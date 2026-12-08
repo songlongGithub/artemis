@@ -113,8 +113,10 @@ def require_clean_checkout() -> None:
             raise ValueError("Finish the existing Git operation before updating.")
 
 
-def update(state_path: Path) -> int:
+def update(state_path: Path, expected_head: str | None = None) -> int:
     require_clean_checkout()
+    if expected_head is not None and git("rev-parse", "HEAD") != expected_head:
+        raise ValueError("Deployment HEAD changed since upstream validation; nothing updated.")
     branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
     try:
         remote = git("config", "--get", f"branch.{branch}.remote")
@@ -130,6 +132,8 @@ def update(state_path: Path) -> int:
     try:
         print(f"Fetching {remote} {merge_ref}...", flush=True)
         subprocess.run(["git", "fetch", remote, merge_ref], check=True)
+        if expected_head is not None and git("rev-parse", "FETCH_HEAD") != expected_head:
+            raise ValueError("Remote changed since upstream validation; deployment stopped.")
         subprocess.run(["git", "merge", "--ff-only", "FETCH_HEAD"], check=True)
         if not shutil.which("uv"):
             raise RuntimeError("uv is required for dependency checks and tests.")
@@ -197,7 +201,8 @@ def update(state_path: Path) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument("--expected-head", help="Deploy only this verified local/remote commit")
+    args = parser.parse_args()
     os.chdir(ROOT)
     lock_path = Path(git("rev-parse", "--git-path", "artemis-update.lock"))
     state_path = Path(git("rev-parse", "--git-path", "artemis-update-state.json"))
@@ -208,7 +213,7 @@ def main() -> int:
             print("Another Artemis update is running; nothing changed.", file=sys.stderr)
             return 75
         try:
-            return update(state_path)
+            return update(state_path, expected_head=args.expected_head)
         except ValueError as exc:
             print(exc, file=sys.stderr)
             return 2

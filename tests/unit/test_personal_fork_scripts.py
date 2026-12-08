@@ -382,3 +382,14 @@ def test_invalid_mcp_arguments_never_start_process(helper, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         helper.main()
     assert exc.value.code == 2
+
+
+def test_expected_head_prevents_deploying_unvalidated_remote(checkout):
+    c = checkout
+    previous = git(c.repo, "rev-parse", "HEAD")
+    publish(c)
+    result = update(c, "--expected-head", previous)
+    assert result.returncode == 2
+    assert "Remote changed since upstream validation" in result.stderr
+    assert git(c.repo, "rev-parse", "HEAD") == previous
+    assert not c.log.exists()

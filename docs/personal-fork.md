@@ -77,3 +77,78 @@ baseline. Tests of timeout, JSON repair, pause isolation and final-report guards
 use local fake providers and temporary trace directories, with no device, Broker
 or weather request. Live smoke checks are separate, bounded and read-only; they
 do not replace business acceptance or repair historical inconclusive results.
+
+## Synchronize official Google sources
+
+Normal `update-tools artemis` still updates from the personal tracking branch.
+Use the separate command below to integrate Google changes, verify them and then
+publish/deploy the personal fork:
+
+```sh
+./scripts/sync_upstream.sh
+```
+
+The deployment checkout must be clean, on `main`, and track `origin/main`.
+`origin` remains your personal fork; `upstream` is the official Google repository.
+The script prints both endpoints, freezes their `main` commits, creates a
+`codex/sync-google-*` branch in a separate worktree, and merges with ordinary Git.
+Existing personal commits are retained as ancestors; it never rebases, resets,
+stashes, selects an entire conflict side, or force-pushes. Normal Git merge
+conflicts require explicit resolution in the preserved sync worktree.
+
+Validation uses a separate virtual environment and runtime/trace directories,
+`uv sync --dev --locked`, dummy test credentials, and focused regression tests
+for model routing, Flash, Decisions, retention, queues, diagnostics and update
+scripts. It does not drive a phone or claim business acceptance. The formal
+checkout and its `.env` are not used as the validation environment. If a merge
+changes behavior outside these checks, extend the regression selection before
+promotion.
+
+Only after validation succeeds and local/remote `main` are rechecked does the
+script fast-forward local `main`, push the exact candidate to `origin/main`,
+read it back, and call `update_artemis.sh --expected-head <candidate>`. The deploy
+updater checks both local HEAD and fetched remote HEAD before changing code or
+reconciling dependencies. This binds deployment to the tested commit. It retains
+the normal patched-scrcpy build check and successful-validation cache behavior.
+Existing live MCP/daemon processes are not interrupted; reload them when idle
+if imported modules changed. Deployment completion means checkout/environment
+updated, not that every running process was restarted.
+
+Each run prints a private receipt under the repository's common Git directory,
+`artemis-upstream-sync/<run>/state.json`. It records frozen commits, the sync
+worktree, validation logs, promotion, push and deployment separately. Worktrees
+and sync branches are retained for inspection; remove a finished worktree with
+`git worktree remove <path>` after reviewing its receipt. No automatic deletion
+is performed.
+
+For inspection before publishing:
+
+```sh
+./scripts/sync_upstream.sh --prepare-only
+```
+
+For a conflict, resolve and commit the selected files in the printed worktree,
+then continue the original run:
+
+```sh
+./scripts/sync_upstream.sh --resume /absolute/path/to/state.json
+```
+
+Resuming reruns validation and rechecks the original local/remote snapshots. A
+concurrent change to `main` stops promotion; a new run can integrate it. A push
+whose result was not confirmed is not automatically replayed: the script reads
+remote `main` and accepts an exact match; otherwise inspect the original attempt
+before an explicitly chosen retry. Push failure leaves the promoted local commit
+and receipt intact, and does not run deployment. A deployment failure retains
+the successful push receipt and can be resumed.
+
+To integrate an already committed personal development branch in the same run:
+
+```sh
+./scripts/sync_upstream.sh --include-ref codex/your-change
+```
+
+The selected commit must contain the deployment `main`; uncommitted files from
+other worktrees are never included. `--repo /absolute/deployment/checkout` allows
+running the script from a development worktree while keeping deployment pinned
+to its own clean `main`.
