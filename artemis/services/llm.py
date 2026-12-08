@@ -36,7 +36,6 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 
 from artemis.config import (
     PAUSE_FILE,
-    LLMWithFallback,
     get_default_llm_config,
     settings,
 )
@@ -931,8 +930,8 @@ def _resolve_endpoint(
     is_utils: bool = False,
     use_fallback: bool = False,
     reasoning_effort: str | None = None,
-) -> ModelEndpoint:
-    """Cleanly resolves a ModelEndpoint from context llm_config."""
+) -> ModelEndpoint | None:
+    """Resolve the endpoint; an omitted fallback explicitly disables failover."""
     if getattr(ctx, "llm_config", None) is None:
         try:
             ctx.llm_config = get_default_llm_config()
@@ -947,10 +946,9 @@ def _resolve_endpoint(
     cfg = ctx.llm_config.get_utils(name) if is_utils else ctx.llm_config.get_agent(name)
 
     if use_fallback:
-        if isinstance(cfg, LLMWithFallback) or (hasattr(cfg, "fallback") and cfg.fallback):
-            cfg = cfg.fallback
-        else:
-            raise ValueError(f"LLM configuration for '{name}' has no fallback!")
+        cfg = getattr(cfg, "fallback", None)
+        if cfg is None:
+            return None
 
     def _get_val(obj, attr, expected_type):
         val = getattr(obj, attr, None)
@@ -982,7 +980,7 @@ def _get_llm(
     use_fallback: bool = False,
     temperature: float | None = None,
     reasoning_effort: str | None = None,
-) -> BaseChatModel:
+) -> BaseChatModel | None:
     """Resolves and instantiates the appropriate LLM wrapper for the given agent role."""
     endpoint = _resolve_endpoint(
         ctx,
@@ -991,6 +989,8 @@ def _get_llm(
         use_fallback=use_fallback,
         reasoning_effort=reasoning_effort,
     )
+    if endpoint is None:
+        return None
     if temperature is not None:
         endpoint = endpoint.model_copy(update={"temperature": temperature})
     raw_model = ModelFactory.get_model(endpoint)
@@ -1013,6 +1013,22 @@ class _ObservedFallback(FallbackRunner):
     runs, the retry layer knows a fallback exists and hands over as soon as
     retries run out instead of pausing the task.
     """
+
+    async def run[T](
+        self,
+        main_call: Callable[[], Awaitable[T]],
+        fallback_call: Callable[[], Awaitable[T]] | None = None,
+        none_should_fallback: bool = True,
+    ) -> T:
+        if fallback_call is None:
+            # A single-model configuration must surface exhaustion rather than
+            # pause indefinitely or construct an unconfigured provider.
+            token = _PAUSE_ALLOWED.set(False)
+            try:
+                return await main_call()
+            finally:
+                _PAUSE_ALLOWED.reset(token)
+        return await super().run(main_call, fallback_call, none_should_fallback)
 
     def __init__(self, *, fast_action_failover: bool = False):
         self.fast_action_failover = fast_action_failover
@@ -1074,11 +1090,11 @@ async def acomplete_operator(
     if not isinstance(primary, RobustChatModelWrapper) or primary.endpoint is None:
         return await invoke(primary, messages)
     backup = _resolve_endpoint(ctx, "operator", use_fallback=True)
-    if (backup.provider, backup.model_name) == (
+    if backup is None or (backup.provider, backup.model_name) == (
         primary.endpoint.provider,
         primary.endpoint.model_name,
     ):
-        return await invoke(primary, messages)
+        return await _with_action_fallback(main_call=lambda: invoke(primary, messages))
 
     async def invoke_backup():
         model = get_llm(ctx, name="operator", use_fallback=True)

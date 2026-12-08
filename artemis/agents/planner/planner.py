@@ -325,7 +325,8 @@ class PlannerNode:
 
         if all_tools:
             llm = llm.bind_tools(all_tools)
-            llm_fallback = llm_fallback.bind_tools(all_tools)
+            if llm_fallback is not None:
+                llm_fallback = llm_fallback.bind_tools(all_tools)
 
         current_messages = messages
         max_validation_attempts = 3
@@ -339,9 +340,13 @@ class PlannerNode:
                     main_call=lambda: invoke_llm_with_timeout_message(
                         acomplete(llm, current_messages)
                     ),
-                    fallback_call=lambda: invoke_llm_with_timeout_message(
-                        acomplete(llm_fallback, current_messages)
-                    ),
+                    fallback_call=(
+                        lambda: invoke_llm_with_timeout_message(
+                            acomplete(llm_fallback, current_messages)
+                        )
+                    )
+                    if llm_fallback is not None
+                    else None,
                 )
 
                 if response is None or not response.tool_calls:

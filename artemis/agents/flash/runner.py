@@ -82,9 +82,7 @@ from artemis.mcp.action_executor import McpActionExecutor
 from artemis.mcp.observation import observe
 from artemis.memory.transcript import PRO_UI_LIST_MARKER, TranscriptLedger, mark_ephemeral
 from artemis.services.llm import (
-    RobustChatModelWrapper,
     acomplete_operator,
-    get_google_llm,
     get_llm,
 )
 from artemis.tools.history import history_tool_declarations
@@ -280,13 +278,8 @@ class FlashRunner:
     _llm = None
 
     def _init_llm(self):
-        """Initializes the Universal LLM via the Service Layer."""
-        try:
-            return get_llm(self.ctx, name="operator", reasoning_effort="medium")
-        except Exception as e:
-            logger.warning(f"Failed to get operator LLM from config, using default: {e}")
-
-            return RobustChatModelWrapper(get_google_llm(model_name="gemini-2.5-flash"), self.ctx)
+        """Initialize the configured Operator; construction failures are explicit."""
+        return get_llm(self.ctx, name="operator", reasoning_effort="medium")
 
     def _render_system_prompt(self, tools_declaration: list) -> str:
         """Renders the system prompt from the flash_runner.md template.

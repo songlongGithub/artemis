@@ -91,7 +91,7 @@ class LLM(BaseModel):
 class LLMWithFallback(LLM):
     """LLM configuration with automatic secondary fallback and timeout specs."""
 
-    fallback: LLM
+    fallback: LLM | None = None
     fix_model: str | None = None
     timeout: float | None = None
 

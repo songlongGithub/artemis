@@ -443,9 +443,13 @@ async def _run_react_loop(
 
         response = await with_fallback(
             main_call=lambda: invoke_llm_with_timeout_message(acomplete(llm_with_tools, messages)),
-            fallback_call=lambda: invoke_llm_with_timeout_message(
-                acomplete(llm_fallback_with_tools, messages)
-            ),
+            fallback_call=(
+                lambda: invoke_llm_with_timeout_message(
+                    acomplete(llm_fallback_with_tools, messages)
+                )
+            )
+            if llm_fallback_with_tools is not None
+            else None,
         )
         text = content_to_text(response.content).strip()
 
@@ -486,7 +490,7 @@ async def _format_structured(
     Returns None if no schema is configured. If the call fails, falls back to
     parsing the answer locally, and then to the answer text. Never raises.
     """
-    bound = output_config.bind_structured_output(llm, llm_fallback)
+    bound = output_config.bind_structured_output(llm, llm_fallback or llm)
     if bound is None:
         return None
     structured_llm, structured_llm_fallback = bound
@@ -508,9 +512,13 @@ async def _format_structured(
             main_call=lambda: invoke_llm_with_timeout_message(
                 structured_llm.ainvoke(format_messages)
             ),
-            fallback_call=lambda: invoke_llm_with_timeout_message(
-                structured_llm_fallback.ainvoke(format_messages)
-            ),
+            fallback_call=(
+                lambda: invoke_llm_with_timeout_message(
+                    structured_llm_fallback.ainvoke(format_messages)
+                )
+            )
+            if llm_fallback is not None
+            else None,
         )
         if response is None:
             raise ValueError("the model returned no structured output")
@@ -574,7 +582,7 @@ async def outputter(
         investigation,
         messages,
         llm.bind_tools(tools=tools),
-        llm_fallback.bind_tools(tools=tools),
+        llm_fallback.bind_tools(tools=tools) if llm_fallback is not None else None,
     )
 
     saved_report = _read_saved_report(ctx) if investigation.report_written else None

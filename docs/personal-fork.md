@@ -191,3 +191,24 @@ threads and a real child process. Admission, cancellation, worker failure and
 explicit ADB transport forwarding are included in deployment regression checks.
 Restart idle long-lived daemon/MCP processes after deployment so every cleanup
 participant uses the same transaction protocol.
+
+## OpenAI API-key route for GPT-6.1 Terra
+
+The default and visual/capsule summary model is
+`openai-apikey/gpt-6.1-terra`. The provider prefix selects OpenCodex's existing
+OpenAI API-key backend; the local gateway URL and credential remain in `.env`.
+No upstream key is copied into this repository. There is no secondary
+model route; Flash Decisions stays disabled by default. Initialization and
+request errors are surfaced instead of switching to Gemini.
+
+Flash Operator and Flash summaries use medium reasoning. Pro roles inherit max;
+the package-name Hopper uses low. The request timeout is 120 seconds. Existing
+80K transcript compression limits remain in effect.
+
+Terra clients use stateless Responses (`store=false`), including provider-prefixed
+IDs. Sampling temperature is omitted unless reasoning is explicitly none. A raw
+text probe succeeded through Responses, while the previous Chat Completions tool
+request returned 400. Regression tests cover function-call output replay, omission
+of fallback models, primary-only retry exhaustion without a global pause, and Flash initialization
+errors without an implicit Google client. Planner, Outputter and Hopper accept
+an omitted fallback model.

@@ -170,7 +170,7 @@ class GetLLM(Protocol):
         use_fallback: bool = False,
         temperature: float | None = None,
         reasoning_effort: str | None = None,
-    ) -> BaseChatModel: ...
+    ) -> BaseChatModel | None: ...
 
     @overload
     def __call__(
@@ -193,4 +193,4 @@ class GetLLM(Protocol):
         use_fallback: bool = False,
         temperature: float | None = None,
         reasoning_effort: str | None = None,
-    ) -> BaseChatModel: ...
+    ) -> BaseChatModel | None: ...

@@ -59,14 +59,17 @@ async def hopper(
     llm = get_llm(ctx=ctx, name="hopper", is_utils=True).with_structured_output(HopperOutput)
     try:
         if use_fallback:
-            llm_fallback = get_llm(
-                ctx=ctx, name="hopper", is_utils=True, use_fallback=True
-            ).with_structured_output(HopperOutput)
+            fallback = get_llm(ctx=ctx, name="hopper", is_utils=True, use_fallback=True)
+            llm_fallback = (
+                fallback.with_structured_output(HopperOutput) if fallback is not None else None
+            )
             response: HopperOutput = await with_fallback(
                 main_call=lambda: invoke_llm_with_timeout_message(llm.ainvoke(messages)),
-                fallback_call=lambda: invoke_llm_with_timeout_message(
-                    llm_fallback.ainvoke(messages)
-                ),
+                fallback_call=(
+                    lambda: invoke_llm_with_timeout_message(llm_fallback.ainvoke(messages))
+                )
+                if llm_fallback is not None
+                else None,
             )  # type: ignore
         else:
             response: HopperOutput = await invoke_llm_with_timeout_message(llm.ainvoke(messages))

@@ -8,12 +8,9 @@
   // ------------------------------------------------------------------------------
   "default": {
     "provider": "openai",
-    "model": "gpt-6-luna--fast",
+    "model": "openai-apikey/gpt-6.1-terra",
     "reasoning_effort": "max",
-    "fallback": {
-      "provider": "openai",
-      "model": "google-antigravity/gemini-3.8-flash"
-    }
+    "timeout": 120
   },
 
   // ------------------------------------------------------------------------------
@@ -83,7 +80,7 @@
     "summarizer": {},
 
     // 🔽 Hopper: Fast lightweight package name locator
-    "hopper": {},
+    "hopper": { "reasoning_effort": "low" },
 
     // 📝 Outputter: Synthesizes execution trace into final output report
     "outputter": {},
@@ -125,7 +122,7 @@
       // replacing images only after strictly objective, high-density summaries are ready.
       "step_summarizer": {
         "enabled": true, // Whether background step summarization is active
-        "model": "gpt-6-luna--fast", // Lightweight model for fast background inference
+        "model": "openai-apikey/gpt-6.1-terra", // Visual summaries use the same API-key route
         "reasoning_effort": "medium", // Flash summaries only; Pro inherits the global max
         "prune_history_xml": true // Prune outdated heavy XML trees from historical steps
       }
@@ -227,7 +224,7 @@
         // call each); milestone closes are exempt, the hard line waives it.
         "min_steps": 3,
         "target_source_tokens": 2000,
-        "model": "gpt-6-luna--fast",
+        "model": "openai-apikey/gpt-6.1-terra",
         "max_chunks": 8
         // "max_eras": 8 // independent era cap; omitted = follows max_chunks
       },
