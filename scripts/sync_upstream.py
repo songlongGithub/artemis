@@ -186,8 +186,11 @@ def validate(receipt: Path, state: dict) -> str:
         if not ancestor(worktree, state[parent], candidate):
             raise SyncError(f"Candidate lost required history: {parent}")
     save(receipt, state, "validating", candidate=candidate)
+    deployment_python = Path(state["repo"]) / ".venv" / "bin" / "python"
+    python = str(deployment_python) if deployment_python.is_file() else sys.executable
     environment = {
         **os.environ,
+        "UV_PYTHON": python,
         "UV_PROJECT_ENVIRONMENT": str(worktree / ".venv"),
         "ARTEMIS_APP_DIR": str(receipt.parent / "test-runtime"),
         "ARTEMIS_TRACES_DIR": str(receipt.parent / "test-traces"),
@@ -201,10 +204,11 @@ def validate(receipt: Path, state: dict) -> str:
     for key in list(environment):
         if key.startswith("ARTEMIS_") and (key.endswith("_JSON") or key.endswith("_JSONC")):
             environment.pop(key)
-    environment.pop("PYTHONPATH", None)
+    for key in ("PYTHONPATH", "PYTEST_ADDOPTS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "VIRTUAL_ENV"):
+        environment.pop(key, None)
     run(
         worktree,
-        ["uv", "sync", "--dev", "--locked"],
+        ["uv", "sync", "--dev", "--locked", "--python", python],
         env=environment,
         log=receipt.parent / "dependencies.log",
     )

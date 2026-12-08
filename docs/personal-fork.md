@@ -97,7 +97,8 @@ stashes, selects an entire conflict side, or force-pushes. Normal Git merge
 conflicts require explicit resolution in the preserved sync worktree.
 
 Validation uses a separate virtual environment and runtime/trace directories,
-`uv sync --dev --locked`, dummy test credentials, and focused regression tests
+`uv sync --dev --locked` pinned to the deployment Python interpreter, dummy test
+credentials, and focused regression tests
 for model routing, Flash, Decisions, retention, queues, diagnostics and update
 scripts. It does not drive a phone or claim business acceptance. The formal
 checkout and its `.env` are not used as the validation environment. If a merge

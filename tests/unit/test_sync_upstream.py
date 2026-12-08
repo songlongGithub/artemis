@@ -163,6 +163,9 @@ def test_merges_validates_pushes_and_deploys_without_losing_personal_history(ins
         Path(s["worktree"]) / ".venv"
     )
     assert calls[-1]["cwd"] == str(c.repo)
+    dependency_check = next(x for x in calls if x["args"][0] == "sync")
+    assert "--python" in dependency_check["args"]
+    assert dependency_check["args"][-1] == sys.executable
     # No upstream changes: run again without creating a spurious merge commit.
     again = sync(c)
     assert again.returncode == 0, again.stdout + again.stderr
