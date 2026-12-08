@@ -212,3 +212,37 @@ request returned 400. Regression tests cover function-call output replay, omissi
 of fallback models, primary-only retry exhaustion without a global pause, and Flash initialization
 errors without an implicit Google client. Planner, Outputter and Hopper accept
 an omitted fallback model.
+
+## Recording readiness and ADB relay compatibility
+
+Recording startup requires `ARTEMIS_FIRST_VIDEO_FRAME`, emitted by the pinned
+scrcpy client after writing its first video packet. `Recording started` only
+means the output file was opened. Timeout, EOF and cancellation stop the owned
+process; they never synthesize a first-frame time or persist a successful start.
+Both output streams are drained throughout the process lifetime into a bounded
+`*.recorder.log` beside each segment, with PID, command, frame and exit evidence.
+
+The controller and ADB driver share `artemis/runtime/recording_process.py`.
+When scrcpy cannot supply a real frame, a compatibility recorder captures real
+ADB PNG screenshots and encodes them using FFmpeg with wall-clock timestamps.
+This path supports static screens and shell-only ADB Remote relays. It is
+explicitly **video only, up to 2 fps**, and returns a warning; normal scrcpy
+recording retains audio. Compatibility segments reuse that backend for the
+current session instead of repeatedly waiting for a broken scrcpy connection.
+The compatibility timeline starts at the first captured image only after the
+encoder confirms a nonzero frame count. This is evidence recording, not
+acceptance of audio capture or smooth motion video.
+
+Reproduce acceptance while holding the shared device's ADB Remote lease and
+renewing it. Authorize/verify the remote ADB endpoint first; pass the USB serial
+or the verified remote serial explicitly. No device is acquired by this script:
+
+```sh
+uv run --no-sync python scripts/verify_scrcpy_recording.py \
+  --device-id SERIAL --rounds 2 --api-rounds 1 --allow-compatibility \
+  --output-dir local-verification/recording-acceptance
+```
+
+The report checks both production recording APIs, decodes every output and
+records compatibility warnings. Omit `--allow-compatibility` when audio/video
+scrcpy capture is a required acceptance criterion.

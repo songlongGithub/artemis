@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from datetime import datetime, timezone, UTC
+from datetime import datetime, UTC
 import hashlib
 import json
 from pathlib import Path
@@ -24,12 +24,13 @@ from artemis.config import settings
 from artemis.context import ArtemisContext, DeviceContext, DevicePlatform
 from artemis.controllers.unified_controller import UnifiedMobileController
 from artemis.runtime import DeviceExecutionLock
+from artemis.runtime.recording_process import start_recording
 from artemis.toolchain import find_scrcpy
 from artemis.utils.video import build_scrcpy_record_command, get_ffprobe_path
 from third_party.mobile_use.utils.video import get_active_session
 
 
-def inspect_video(path: Path) -> dict:
+def inspect_video(path: Path, require_audio: bool = True) -> dict:
     probe = subprocess.run(
         [
             get_ffprobe_path(),
@@ -49,7 +50,13 @@ def inspect_video(path: Path) -> dict:
     )
     metadata = json.loads(probe.stdout)
     streams = metadata["streams"]
-    assert {s["codec_type"] for s in streams} >= {"audio", "video"}, metadata
+    required = {"audio", "video"} if require_audio else {"video"}
+    assert {s["codec_type"] for s in streams} >= required, metadata
+    assert all(
+        s.get("width", 0) > 0 and s.get("height", 0) > 0
+        for s in streams
+        if s["codec_type"] == "video"
+    ), metadata
     assert float(metadata["format"]["duration"]) > 0, metadata
     # ffprobe -count_frames decodes the input without adding an output muxer
     # whose time base can introduce unrelated DTS-quantization warnings.
@@ -63,14 +70,6 @@ def inspect_video(path: Path) -> dict:
         "decoded_frames": {s["codec_type"]: int(s["nb_read_frames"]) for s in streams},
         "decoded": True,
     }
-
-
-async def save_process_log(process, output: Path) -> None:
-    parts = []
-    for stream in (process.stdout, process.stderr):
-        if stream:
-            parts.append(await stream.read())
-    output.write_bytes(b"\n".join(parts))
 
 
 async def run(args: argparse.Namespace, report: dict) -> None:
@@ -98,28 +97,31 @@ async def run(args: argparse.Namespace, report: dict) -> None:
         for index in range(args.rounds):
             output = root / f"startup-{index:03d}.mkv"
             command = build_scrcpy_record_command(str(binary), args.device_id, output)
-            command += ["--time-limit=2"]
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
+            process = await start_recording(command)
             try:
-                stdout, _ = await asyncio.wait_for(process.communicate(), timeout=25)
+                await asyncio.sleep(2)
+                assert process.returncode is None
             finally:
-                if process.returncode is None:
-                    process.kill()
-                    await process.wait()
-            output.with_suffix(".log").write_bytes(stdout)
-            assert process.returncode == 0, (process.returncode, stdout.decode(errors="replace"))
+                await process.stop()
+            assert process.first_frame_at is not None
+            assert process.returncode == 0, list(process.tail)
             report["runs"].append(
                 {
                     "kind": "shared-command",
                     "exit_code": process.returncode,
-                    **await asyncio.to_thread(inspect_video, output),
+                    "warning": process.warning,
+                    "log": str(process.log_path),
+                    **await asyncio.to_thread(
+                        inspect_video,
+                        process.output_path,
+                        not (args.allow_compatibility and process.warning),
+                    ),
                 }
             )
-            print(f"startup {index + 1}/{args.rounds}: video+audio decoded", flush=True)
+            print(
+                f"startup {index + 1}/{args.rounds}: decoded; {process.warning or 'scrcpy audio/video'}",
+                flush=True,
+            )
 
         client = AdbClient(host=settings.ADB_HOST or "127.0.0.1", port=settings.ADB_PORT or 5037)
         ctx = ArtemisContext(
@@ -142,17 +144,22 @@ async def run(args: argparse.Namespace, report: dict) -> None:
             assert process.returncode is None, process.returncode
             assert session.android_segment_index == 0, "Watchdog hid a recorder restart"
             stopped = await controller.stop_video_recording()
-            await save_process_log(process, output / "scrcpy.log")
             assert stopped.success and stopped.video_path, stopped.message
             assert process.returncode == 0, process.returncode
             report["runs"].append(
                 {
                     "kind": "controller",
                     "exit_code": process.returncode,
-                    **await asyncio.to_thread(inspect_video, stopped.video_path),
+                    "warning": stopped.warning,
+                    "log": str(process.log_path),
+                    **await asyncio.to_thread(
+                        inspect_video,
+                        stopped.video_path,
+                        not (args.allow_compatibility and stopped.warning),
+                    ),
                 }
             )
-            print(f"controller {index + 1}/{args.api_rounds}: video+audio decoded", flush=True)
+            print(f"controller {index + 1}/{args.api_rounds}: recording decoded", flush=True)
 
         for index in range(args.api_rounds):
             output = root / f"driver-{index:03d}"
@@ -162,17 +169,22 @@ async def run(args: argparse.Namespace, report: dict) -> None:
             await asyncio.sleep(2)
             assert process.returncode is None, process.returncode
             path = await controller.driver.stop_video_recording()
-            await save_process_log(process, output / "scrcpy.log")
             assert path, "Driver did not finalize recording"
             assert process.returncode == 0, process.returncode
             report["runs"].append(
                 {
                     "kind": "driver",
                     "exit_code": process.returncode,
-                    **await asyncio.to_thread(inspect_video, Path(path)),
+                    "warning": process.warning,
+                    "log": str(process.log_path),
+                    **await asyncio.to_thread(
+                        inspect_video,
+                        Path(path),
+                        not (args.allow_compatibility and process.warning),
+                    ),
                 }
             )
-            print(f"driver {index + 1}/{args.api_rounds}: video+audio decoded", flush=True)
+            print(f"driver {index + 1}/{args.api_rounds}: recording decoded", flush=True)
         report["new_crash_reports"] = [
             str(p) for p in set(diagnostics.glob("scrcpy*.ips")) - before
         ]
@@ -189,6 +201,11 @@ async def run(args: argparse.Namespace, report: dict) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device-id", required=True)
+    parser.add_argument(
+        "--allow-compatibility",
+        action="store_true",
+        help="Accept explicit video-only screenshot compatibility recording",
+    )
     parser.add_argument("--rounds", type=int, default=30)
     parser.add_argument("--api-rounds", type=int, default=3)
     parser.add_argument("--output-dir", type=Path, required=True)

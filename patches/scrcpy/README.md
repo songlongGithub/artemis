@@ -11,6 +11,15 @@ if thread creation fails. Shutdown marks the recorder stopped and closes the
 context under the sink mutex; both sinks reject late opens after shutdown.
 Audio and video remain enabled.
 
+The client also emits and flushes `ARTEMIS_FIRST_VIDEO_FRAME` only after a
+video packet has been written successfully. Opening the file and codec sinks
+is not readiness. Artemis waits for this event, drains both log streams and
+reaps the owned process on timeout or cancellation. When a device/ADB relay
+cannot supply scrcpy video, the shared Python recorder can use an explicit
+video-only screenshot compatibility path (up to 2 fps). Its warning is retained
+in recording results; it does not provide audio capture. Add
+`--allow-compatibility` to the acceptance command below to accept that mode.
+
 The native regression test substitutes a thread launcher that holds the worker
 without running it. It then opens both real packet sinks immediately. Unpatched
 5.0.1 fails at `assert(recorder.ctx)`; the patch passes this deterministic

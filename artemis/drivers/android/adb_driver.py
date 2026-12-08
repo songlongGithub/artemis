@@ -24,7 +24,8 @@ from adbutils import AdbClient, AdbDevice
 from artemis.config.paths import get_temp_dir
 from artemis.drivers.base import BaseDeviceDriver, KeyCode, ScreenData, SwipeDirection
 from artemis.toolchain import find_ffmpeg, find_scrcpy
-from artemis.utils.video import build_scrcpy_record_command
+from artemis.runtime.recording_process import start_recording
+from artemis.utils.video import build_scrcpy_record_command, remux_recording_to_mp4
 from artemis.utils.ui_filter import filter_ui_hierarchy
 from third_party.mobile_use.clients.ui_automator_client import (
     UIAutomatorClient,
@@ -450,58 +451,26 @@ class AndroidAdbDriver(BaseDeviceDriver):
                 self._recording_mkv_path,
                 lock_capture_orientation=False,
             )
-            self._scrcpy_process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            await asyncio.sleep(0.5)
-        except Exception as e:
-            logger.warning(f"Failed to start scrcpy subprocess: {e}")
+            self._scrcpy_process = await start_recording(cmd)
+            self._recording_mkv_path = self._scrcpy_process.output_path
+            if self._scrcpy_process.warning:
+                logger.warning(self._scrcpy_process.warning)
+        except Exception:
+            self._scrcpy_process = None
+            raise
 
     async def stop_video_recording(self) -> str | None:
         """Stops background video capture and returns local recording file path."""
-        if hasattr(self, "_scrcpy_process") and self._scrcpy_process:
+        recorder = getattr(self, "_scrcpy_process", None)
+        if recorder:
             try:
-                self._scrcpy_process.terminate()
-                await asyncio.wait_for(self._scrcpy_process.wait(), timeout=5.0)
-            except (TimeoutError, ProcessLookupError, OSError) as e:
-                # Already exited, or did not stop within the timeout; a lingering
-                # scrcpy may keep the MKV file locked on Windows.
-                logger.debug(f"scrcpy process did not terminate cleanly: {e}")
-            self._scrcpy_process = None
-
-        mkv = getattr(self, "_recording_mkv_path", None)
-        mp4 = getattr(self, "_recording_output_path", None)
-
-        if mkv and mkv.exists() and mp4:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    find_ffmpeg(),
-                    "-y",
-                    "-i",
-                    str(mkv),
-                    "-c",
-                    "copy",
-                    "-movflags",
-                    "+faststart",
-                    str(mp4),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                await proc.wait()
-                if mp4.exists() and mp4.stat().st_size > 0:
-                    try:
-                        mkv.unlink()
-                    except OSError:
-                        # Best-effort cleanup of the intermediate MKV file.
-                        pass
-                    return str(mp4)
-            except Exception as e:
-                logger.warning(f"Failed to convert MKV to MP4 in AdbDriver: {e}")
-
-        if mp4 and mp4.exists():
-            return str(mp4)
-        if mkv and mkv.exists():
-            return str(mkv)
+                await recorder.stop()
+            finally:
+                self._scrcpy_process = None
+        source = getattr(self, "_recording_mkv_path", None)
+        output = getattr(self, "_recording_output_path", None)
+        if source and output and source.exists() and source.stat().st_size:
+            if await remux_recording_to_mp4(source, output):
+                source.unlink(missing_ok=True)
+                return str(output)
         return None

@@ -74,6 +74,7 @@ class RecordingSession(BaseModel):
     sealed_until: float = 0.0
     is_active: bool = True
     errors: list[str] = []
+    recording_warning: str | None = None
 
 
 class VideoRecordingResult(BaseModel):

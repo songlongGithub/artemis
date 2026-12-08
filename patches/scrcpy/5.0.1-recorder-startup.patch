@@ -1,17 +1,31 @@
+--- a/app/meson.build
++++ b/app/meson.build
+@@ -271,0 +272,11 @@
++        ['test_recorder_startup', [
++            'tests/test_recorder_startup.c',
++            'src/options.c',
++            'src/util/log.c',
++            'src/util/memory.c',
++            'src/util/str.c',
++            'src/util/strbuf.c',
++            'src/util/term.c',
++            'src/util/thread.c',
++            'src/util/tick.c',
++        ]],
 --- a/app/src/recorder.c
 +++ b/app/src/recorder.c
-@@ -168,6 +168,7 @@
- sc_recorder_close_output_file(struct sc_recorder *recorder) {
-     avio_close(recorder->ctx->pb);
-     avformat_free_context(recorder->ctx);
+@@ -120 +120,7 @@
+-    return sc_recorder_write_stream(recorder, &recorder->video_stream, packet);
++    bool ok = sc_recorder_write_stream(recorder, &recorder->video_stream, packet);
++    if (ok && !recorder->first_video_packet_received) {
++        recorder->first_video_packet_received = true;
++        LOGI("ARTEMIS_FIRST_VIDEO_FRAME");
++        fflush(stdout);
++    }
++    return ok;
+@@ -170,0 +177 @@
 +    recorder->ctx = NULL;
- }
- 
- static inline bool
-@@ -451,18 +452,6 @@
-     return !error;
- }
- 
+@@ -454,12 +460,0 @@
 -static bool
 -sc_recorder_record(struct sc_recorder *recorder) {
 -    bool ok = sc_recorder_open_output_file(recorder);
@@ -24,39 +38,20 @@
 -    return ok;
 -}
 -
- static int
- run_recorder(void *data) {
-     struct sc_recorder *recorder = data;
-@@ -471,11 +460,13 @@
-     bool ok = sc_thread_set_priority(SC_THREAD_PRIORITY_LOW);
-     (void) ok; // We don't care if it worked
- 
+@@ -474 +469 @@
 -    bool success = sc_recorder_record(recorder);
 +    bool success = sc_recorder_process_packets(recorder);
- 
-     sc_mutex_lock(&recorder->mutex);
-     // Prevent the producer from pushing any new packet
-     recorder->stopped = true;
+@@ -478,0 +474,2 @@
 +    // Exclude late sink opens while releasing their shared context.
 +    sc_recorder_close_output_file(recorder);
-     // Discard pending packets
-     sc_recorder_queue_clear(&recorder->video_queue);
-     sc_recorder_queue_clear(&recorder->audio_queue);
-@@ -647,6 +638,10 @@
-     assert(!recorder->audio_init);
- 
-     sc_mutex_lock(&recorder->mutex);
+@@ -649,0 +647,4 @@
 +    if (recorder->stopped) {
 +        sc_mutex_unlock(&recorder->mutex);
 +        return false;
 +    }
- 
-     AVStream *stream = avformat_new_stream(recorder->ctx, NULL);
-     if (!stream) {
-@@ -828,10 +823,18 @@
- 
- bool
- sc_recorder_start(struct sc_recorder *recorder) {
+@@ -783,0 +785 @@
++    recorder->first_video_packet_received = false;
+@@ -830,0 +833,7 @@
 +    // Packet sinks may open as soon as this function returns. Initialize the
 +    // shared context before starting any producer, even if the low-priority
 +    // recorder thread has not been scheduled yet.
@@ -64,17 +59,15 @@
 +        return false;
 +    }
 +
-     bool ok = sc_thread_create(&recorder->thread, run_recorder,
-                                "scrcpy-recorder", recorder);
-     if (!ok) {
-         LOGE("Could not start recorder thread");
+@@ -834,0 +844 @@
 +        sc_recorder_close_output_file(recorder);
-         return false;
-     }
- 
+--- a/app/src/recorder.h
++++ b/app/src/recorder.h
+@@ -53,0 +54 @@
++    bool first_video_packet_received;
 --- /dev/null
 +++ b/app/tests/test_recorder_startup.c
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,102 @@
 +// Deterministically hold the recorder worker until both packet sinks open.
 +// The production bug used a NULL context when the demuxers won this race.
 +#include <assert.h>
@@ -132,6 +125,8 @@
 +    assert(recorder.audio_packet_sink.ops->open(&recorder.audio_packet_sink,
 +                                               params, NULL));
 +    assert(recorder.ctx->nb_streams == 2);
++    // Opening a file and codec sinks is not a written video frame.
++    assert(!recorder.first_video_packet_received);
 +    avcodec_parameters_free(&params);
 +    sc_recorder_stop(&recorder);
 +    pending_worker(pending_userdata);
@@ -175,23 +170,3 @@
 +    sc_recorder_destroy(&recorder);
 +    return 0;
 +}
---- a/app/meson.build
-+++ b/app/meson.build
-@@ -269,6 +269,17 @@
- # do not build tests in release (assertions would not be executed at all)
- if get_option('buildtype') == 'debug'
-     tests = [
-+        ['test_recorder_startup', [
-+            'tests/test_recorder_startup.c',
-+            'src/options.c',
-+            'src/util/log.c',
-+            'src/util/memory.c',
-+            'src/util/str.c',
-+            'src/util/strbuf.c',
-+            'src/util/term.c',
-+            'src/util/thread.c',
-+            'src/util/tick.c',
-+        ]],
-         ['test_adb_parser', [
-             'tests/test_adb_parser.c',
-             'src/adb/adb_device.c',

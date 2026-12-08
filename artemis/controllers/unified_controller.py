@@ -26,9 +26,14 @@ from artemis.config.paths import get_temp_dir
 from artemis.context import ArtemisContext
 from artemis.drivers.factory import get_driver
 from artemis.toolchain import find_scrcpy
+from artemis.runtime.recording_process import (
+    RecorderProcess,
+    ScreenshotRecorderProcess,
+    spawn_scrcpy,
+    start_recording,
+)
 from artemis.utils.video import (
     ANDROID_RECORDING_SEGMENT_SECONDS,
-    await_scrcpy_first_frame,
     build_scrcpy_record_command,
     get_android_display_state,
     remux_recording_to_mp4,
@@ -58,27 +63,16 @@ class UnifiedMobileController(UnifiedMobileControllerBase):
         self._segment_cache: dict[tuple[str, int, float, float], VideoRecordingResult] = {}
 
     @staticmethod
-    async def _spawn_scrcpy(command: list[str]) -> asyncio.subprocess.Process:
-        kwargs: dict[str, Any] = {
-            "stdout": asyncio.subprocess.PIPE,
-            "stderr": asyncio.subprocess.PIPE,
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-        return await asyncio.create_subprocess_exec(*command, **kwargs)
+    async def _spawn_scrcpy(command: list[str]) -> RecorderProcess:
+        return await spawn_scrcpy(command)
 
     @staticmethod
-    async def _stop_scrcpy(process: asyncio.subprocess.Process) -> None:
-        """Ask scrcpy to flush its recorder before falling back to termination."""
-        if process.returncode is not None:
-            return
-        try:
+    async def _stop_scrcpy(process) -> None:
+        if isinstance(process, RecorderProcess):
+            await process.stop()
+        elif process.returncode is None:
             process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
-            await asyncio.wait_for(process.wait(), timeout=8.0)
-        except (ProcessLookupError, TimeoutError):
-            if process.returncode is None:
-                process.terminate()
-                await asyncio.wait_for(process.wait(), timeout=5.0)
+            await asyncio.wait_for(process.wait(), 8.0)
 
     def _get_device_id(self) -> str:
         if self.ctx and self.ctx.device and self.ctx.device.device_id:
@@ -271,7 +265,7 @@ class UnifiedMobileController(UnifiedMobileControllerBase):
 
     def _finalize_current_segment(self, session: RecordingSession, end_time: float) -> None:
         source_path = session.local_video_path
-        if not source_path or not source_path.exists():
+        if not source_path or not source_path.exists() or source_path.stat().st_size == 0:
             return
         if any(Path(record["path"]) == source_path for record in session.android_segment_records):
             return
@@ -339,21 +333,25 @@ class UnifiedMobileController(UnifiedMobileControllerBase):
         session.generation = session.android_segment_index
         output_dir = session.local_video_path.parent
         new_video_path = output_dir / f"recording_{session.android_segment_index:03d}.mkv"
-        process = await self._spawn_scrcpy(
-            build_scrcpy_record_command(find_scrcpy(), session.device_id, new_video_path)
-        )
-        spawned_at = time.time()
-        first_frame_at = await await_scrcpy_first_frame(process, spawned_at)
-        if process.returncode is not None:
-            stderr = await process.stderr.read()
-            logger.error(f"Failed to start scrcpy segment: {stderr.decode(errors='replace')}")
+        try:
+            process = await start_recording(
+                build_scrcpy_record_command(find_scrcpy(), session.device_id, new_video_path),
+                spawn=self._spawn_scrcpy,
+                prefer_compat=isinstance(session.process, ScreenshotRecorderProcess),
+            )
+        except Exception as error:
+            message = f"Failed to start recording segment {session.android_segment_index}: {error}"
+            logger.error(message)
+            session.errors.append(message)
+            session.is_active = False
+            self._record_recording_failure(session, message)
             return False
         session.process = process
-        session.local_video_path = new_video_path
-        session.android_segment_started_at = first_frame_at
+        session.local_video_path = process.output_path
+        session.android_segment_started_at = process.first_frame_at
+        session.recording_warning = process.warning or session.recording_warning
         logger.info(
-            f"scrcpy segment {session.android_segment_index} first frame estimated "
-            f"{first_frame_at - spawned_at:.2f}s after spawn"
+            f"Recording segment ready; first_frame={process.first_frame_at}; log={process.log_path}"
         )
         if display_state:
             session.android_rotation, session.capture_width, session.capture_height = display_state
@@ -379,8 +377,7 @@ class UnifiedMobileController(UnifiedMobileControllerBase):
                 if not crashed and not rotated and segment_age < ANDROID_RECORDING_SEGMENT_SECONDS:
                     continue
 
-                if not crashed:
-                    await self._stop_scrcpy(session.process)
+                await self._stop_scrcpy(session.process)
                 self._finalize_current_segment(session, time.time())
                 reason = (
                     "rotation" if rotated else "time limit" if not crashed else "recorder crash"
@@ -448,38 +445,18 @@ class UnifiedMobileController(UnifiedMobileControllerBase):
             if display_state:
                 session.capture_width, session.capture_height = display_state[1:]
 
-            # Start scrcpy in background
             cmd = build_scrcpy_record_command(find_scrcpy(), device_id, local_video_path)
-
-            process = await self._spawn_scrcpy(cmd)
-            spawned_at = time.time()
-
-            session.process = process
+            # Reserve the session during startup as well as while recording.
             set_active_session(device_id, session)
-
-            logger.info(f"Started scrcpy recording on {device_id}, saving to {local_video_path}")
-
-            # The file's t=0 is the first captured frame, about a second after
-            # spawn. Anchor the recording timeline there: segment offsets and
-            # analyzer clip trimming all treat session.start_time as that t=0.
-            first_frame_at = await await_scrcpy_first_frame(process, spawned_at)
-            if process.returncode is not None:
-                stderr = await process.stderr.read()
-                err_msg = stderr.decode()
-                logger.error(f"scrcpy failed to start on {device_id}: {err_msg}")
-                if self.ctx and self.ctx.data_engine:
-                    self.ctx.data_engine.record_video_start(
-                        video_id=video_id,
-                        device_id=device_id,
-                        local_video_path=local_video_path,
-                        start_time=session.start_time,
-                    )
-                self._record_recording_failure(session, f"scrcpy failed to start: {err_msg}")
-                remove_active_session(device_id)
-                return VideoRecordingResult(
-                    success=False,
-                    message=f"scrcpy failed to start: {err_msg}",
-                )
+            process = await start_recording(cmd, spawn=self._spawn_scrcpy)
+            session.process = process
+            session.local_video_path = process.output_path
+            session.recording_warning = process.warning
+            first_frame_at = process.first_frame_at
+            spawned_at = process.spawned_at
+            logger.info(f"Recorder ready on {device_id}; log={process.log_path}")
+            if process.warning:
+                logger.warning(process.warning)
 
             session.start_time = first_frame_at
             session.android_segment_started_at = first_frame_at
@@ -490,7 +467,7 @@ class UnifiedMobileController(UnifiedMobileControllerBase):
                     f"{first_frame_at - session.data_engine_start_time:.2f}s"
                 )
             logger.info(
-                f"scrcpy first frame estimated {first_frame_at - spawned_at:.2f}s after spawn"
+                f"Recorder first frame received {first_frame_at - spawned_at:.2f}s after spawn"
                 f"{timeline_note}"
             )
 
@@ -498,7 +475,7 @@ class UnifiedMobileController(UnifiedMobileControllerBase):
                 self.ctx.data_engine.record_video_start(
                     video_id=video_id,
                     device_id=device_id,
-                    local_video_path=local_video_path,
+                    local_video_path=session.local_video_path,
                     start_time=session.start_time,
                 )
 
@@ -507,14 +484,24 @@ class UnifiedMobileController(UnifiedMobileControllerBase):
             return VideoRecordingResult(
                 success=True,
                 message=f"Recording started on {device_id}",
+                warning=session.recording_warning,
                 video_id=session.video_id,
                 generation=session.generation,
                 sealed_until=session.sealed_until,
                 source_revision=f"{session.video_id}:{session.generation}:active",
             )
 
+        except asyncio.CancelledError:
+            if (pending := get_active_session(device_id)) and pending.process:
+                await self._stop_scrcpy(pending.process)
+            remove_active_session(device_id)
+            raise
         except Exception as e:
-            logger.error(f"Failed to start scrcpy recording: {e}")
+            logger.error(f"Failed to start recording: {e}")
+            if pending := get_active_session(device_id):
+                if pending.process:
+                    await self._stop_scrcpy(pending.process)
+                self._record_recording_failure(pending, str(e))
             return abort_recording(device_id, "start", e)
 
     async def stop_video_recording(self) -> VideoRecordingResult:
@@ -557,6 +544,9 @@ class UnifiedMobileController(UnifiedMobileControllerBase):
             if process is not None:
                 try:
                     await self._stop_scrcpy(process)
+                    session.recording_warning = (
+                        getattr(process, "warning", None) or session.recording_warning
+                    )
                 except Exception as proc_e:
                     logger.warning(f"Error terminating scrcpy process: {proc_e}")
 
@@ -634,6 +624,7 @@ class UnifiedMobileController(UnifiedMobileControllerBase):
             return VideoRecordingResult(
                 success=True,
                 message=f"Recording stopped, saved {len(mp4_paths)} video segments",
+                warning=session.recording_warning,
                 video_path=final_video_path,
                 video_id=session.video_id,
                 generation=session.generation,

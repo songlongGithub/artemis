@@ -315,26 +315,38 @@ async def test_unified_controller_start_recording(mock_ctx, tmp_path):
     controller = UnifiedMobileController(mock_ctx)
     remove_active_session("emulator-5554")
 
-    # Mock scrcpy subprocess
-    mock_proc = MagicMock()
-    mock_proc.returncode = None
+    async def ready(command, **kwargs):
+        process = MagicMock(returncode=None)
+        process.output_path = Path(command[command.index("--record") + 1])
+        process.first_frame_at = time.time()
+        process.spawned_at = process.first_frame_at - 0.2
+        process.log_path = tmp_path / "recorder.log"
+        process.warning = None
+        return process
 
-    with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=mock_proc)):
-        with patch(
+    with (
+        patch("artemis.controllers.unified_controller.start_recording", side_effect=ready),
+        patch.object(controller, "_recording_watchdog", AsyncMock()),
+        patch(
             "artemis.controllers.unified_controller.get_android_display_state",
             AsyncMock(return_value=(0, 1080, 2424)),
-        ):
-            with patch("asyncio.sleep", AsyncMock()):
-                res = await controller.start_video_recording(output_dir=tmp_path)
-
-                assert res.success is True
-                assert get_active_session("emulator-5554") is not None
-                assert mock_ctx.data_engine.record_video_start.called
-
-                # Calling start again should report already in progress
-                res2 = await controller.start_video_recording(output_dir=tmp_path)
-                assert res2.success is False
-                assert "already in progress" in res2.message
+        ),
+    ):
+        res = await controller.start_video_recording(output_dir=tmp_path)
+        assert res.success is True
+        assert get_active_session("emulator-5554") is not None
+        assert mock_ctx.data_engine.record_video_start.called
+        session = get_active_session("emulator-5554")
+        assert (
+            mock_ctx.data_engine.record_video_start.call_args.kwargs["start_time"]
+            == session.start_time
+        )
+        assert session.android_segment_started_at == session.start_time
+        assert session.start_time > session.process.spawned_at
+        assert not (await controller.start_video_recording(output_dir=tmp_path)).success
+        session = get_active_session("emulator-5554")
+        session.watchdog_task.cancel()
+        await asyncio.gather(session.watchdog_task, return_exceptions=True)
 
     remove_active_session("emulator-5554")
 
@@ -346,15 +358,21 @@ async def test_recording_uses_selected_scrcpy_for_initial_and_rotated_segments(m
     device_id = "emulator-5554"
     remove_active_session(device_id)
     selected = str(tmp_path / "fixed-scrcpy")
-    process = MagicMock(returncode=None)
+
+    async def ready(command, **kwargs):
+        process = MagicMock(returncode=None)
+        process.output_path = Path(command[command.index("--record") + 1])
+        process.first_frame_at = time.time()
+        process.spawned_at = process.first_frame_at - 0.2
+        process.first_frame = AsyncMock(return_value=process.first_frame_at)
+        process.log_path = tmp_path / "recorder.log"
+        process.warning = None
+        return process
+
     with (
         patch("artemis.controllers.unified_controller.find_scrcpy", return_value=selected),
-        patch.object(controller, "_spawn_scrcpy", AsyncMock(return_value=process)) as spawn,
+        patch.object(controller, "_spawn_scrcpy", side_effect=ready) as spawn,
         patch.object(controller, "_recording_watchdog", AsyncMock()),
-        patch(
-            "artemis.controllers.unified_controller.await_scrcpy_first_frame",
-            AsyncMock(return_value=time.time()),
-        ),
         patch(
             "artemis.controllers.unified_controller.get_android_display_state",
             AsyncMock(return_value=(0, 1080, 2424)),
@@ -388,7 +406,7 @@ async def test_unified_controller_stop_recording(mock_ctx, tmp_path):
     mkv_path = tmp_path / "recording.mkv"
     mkv_path.write_bytes(b"dummy mkv content")
 
-    mock_proc = MagicMock()
+    mock_proc = MagicMock(warning=None)
     mock_proc.returncode = None
     mock_proc.terminate = MagicMock()
     mock_proc.wait = AsyncMock()
@@ -430,7 +448,7 @@ async def test_unified_controller_extract_segment_metadata(mock_ctx, tmp_path):
     mkv_path = tmp_path / "recording.mkv"
     mkv_path.write_bytes(b"dummy mkv content")
 
-    mock_proc = MagicMock()
+    mock_proc = MagicMock(warning=None)
     mock_proc.returncode = None
 
     session = RecordingSession(
@@ -469,7 +487,7 @@ async def test_segment_cache_is_scoped_to_recording_generation(mock_ctx, tmp_pat
         start_time=time.time() - 20.0,
         data_engine_start_time=time.time() - 20.0,
         local_video_path=recording,
-        process=MagicMock(returncode=None),
+        process=MagicMock(returncode=None, warning=None),
     )
     set_active_session("emulator-5554", session)
 
@@ -535,7 +553,7 @@ async def test_unified_controller_crash_recovery_and_multi_segment(mock_ctx, tmp
     seg2 = tmp_path / "recording_1.mkv"
     seg2.write_bytes(b"segment 1")
 
-    mock_proc = MagicMock()
+    mock_proc = MagicMock(warning=None)
     mock_proc.returncode = 1  # Simulated crash
 
     session = RecordingSession(
@@ -597,7 +615,7 @@ async def test_unified_controller_timeline_alignment(mock_ctx, tmp_path):
         start_time=video_start_t,
         data_engine_start_time=session_start_t0,
         local_video_path=mkv_path,
-        process=MagicMock(returncode=None),
+        process=MagicMock(returncode=None, warning=None),
     )
     set_active_session("emulator-5554", session)
 
@@ -628,130 +646,45 @@ async def test_unified_controller_timeline_alignment(mock_ctx, tmp_path):
     remove_active_session("emulator-5554")
 
 
-class _FakeScrcpyProcess:
-    """Minimal stand-in for an asyncio subprocess with a real stdout reader."""
-
-    def __init__(self, lines: list[bytes], *, close: bool = False):
-        self.stdout = asyncio.StreamReader()
-        for line in lines:
-            self.stdout.feed_data(line)
-        if close:
-            self.stdout.feed_eof()
-        self.stderr = MagicMock()
-        self.stderr.read = AsyncMock(return_value=b"")
-        self.returncode = None
-        self.waited = False
-
-    async def wait(self):
-        self.waited = True
-        self.returncode = 1
-        return self.returncode
-
-
 @pytest.mark.asyncio
-async def test_await_scrcpy_first_frame_uses_recording_started_marker():
-    from artemis.utils.video import await_scrcpy_first_frame
-
-    proc = _FakeScrcpyProcess(
-        [
-            b"scrcpy 4.1 <https://github.com/Genymobile/scrcpy>\n",
-            b"INFO: ADB device found:\n",
-            b"INFO: Recording started to matroska file: C:\\rec\\recording.mkv\n",
-        ]
-    )
-    spawned_at = time.time() - 2.0
-    before = time.time()
-    estimate = await await_scrcpy_first_frame(proc, spawned_at)
-    after = time.time()
-
-    assert before <= estimate <= after
-    assert after - before < 0.5
-
-
-@pytest.mark.asyncio
-async def test_await_scrcpy_first_frame_never_precedes_spawn():
-    from artemis.utils.video import await_scrcpy_first_frame
-
-    proc = _FakeScrcpyProcess([b"INFO: Recording started to matroska file: x.mkv\n"])
-    spawned_at = time.time()
-    estimate = await await_scrcpy_first_frame(proc, spawned_at)
-    assert estimate >= spawned_at
-
-
-@pytest.mark.asyncio
-async def test_await_scrcpy_first_frame_falls_back_when_stdout_closes():
-    from artemis.utils.video import SCRCPY_STARTUP_FALLBACK_SECONDS, await_scrcpy_first_frame
-
-    proc = _FakeScrcpyProcess([b"scrcpy 4.1\n"], close=True)
-    spawned_at = time.time()
-    estimate = await await_scrcpy_first_frame(proc, spawned_at)
-
-    assert estimate == pytest.approx(spawned_at + SCRCPY_STARTUP_FALLBACK_SECONDS)
-    assert proc.waited is True
-    assert proc.returncode == 1
-
-
-@pytest.mark.asyncio
-async def test_await_scrcpy_first_frame_falls_back_on_timeout():
-    from artemis.utils.video import SCRCPY_STARTUP_FALLBACK_SECONDS, await_scrcpy_first_frame
-
-    proc = _FakeScrcpyProcess([b"scrcpy 4.1\n"])  # marker never arrives, stdout stays open
-    spawned_at = time.time()
-    estimate = await await_scrcpy_first_frame(proc, spawned_at, timeout=0.1)
-    assert estimate == pytest.approx(spawned_at + SCRCPY_STARTUP_FALLBACK_SECONDS)
-
-
-@pytest.mark.asyncio
-async def test_start_recording_anchors_timeline_to_first_frame(mock_ctx, tmp_path):
+async def test_start_failure_never_records_success(mock_ctx, tmp_path):
     controller = UnifiedMobileController(mock_ctx)
     remove_active_session("emulator-5554")
-
-    proc = _FakeScrcpyProcess([b"INFO: Recording started to matroska file: x.mkv\n"])
-    before = time.time()
     with (
-        patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)),
+        patch(
+            "artemis.controllers.unified_controller.start_recording",
+            AsyncMock(side_effect=RuntimeError("no video frame; log=recorder.log")),
+        ),
         patch(
             "artemis.controllers.unified_controller.get_android_display_state",
-            AsyncMock(return_value=(0, 1080, 2424)),
+            AsyncMock(return_value=None),
         ),
     ):
-        res = await controller.start_video_recording(output_dir=tmp_path)
-
-    try:
-        assert res.success is True
-        session = get_active_session("emulator-5554")
-        assert session is not None
-        assert session.start_time >= before
-        assert session.android_segment_started_at == session.start_time
-        kwargs = mock_ctx.data_engine.record_video_start.call_args.kwargs
-        assert kwargs["start_time"] == session.start_time
-    finally:
-        session = get_active_session("emulator-5554")
-        if session and session.watchdog_task:
-            session.watchdog_task.cancel()
-        remove_active_session("emulator-5554")
+        result = await controller.start_video_recording(tmp_path)
+    assert not result.success
+    assert "recorder.log" in result.message
+    mock_ctx.data_engine.record_video_start.assert_not_called()
+    mock_ctx.data_engine.record_video_failure.assert_called_once()
+    assert get_active_session("emulator-5554") is None
 
 
 @pytest.mark.asyncio
-async def test_next_segment_anchors_at_first_frame(mock_ctx, tmp_path):
+async def test_failed_next_segment_persists_failure(mock_ctx, tmp_path):
     controller = UnifiedMobileController(mock_ctx)
     session = RecordingSession(
         video_id=uuid4(),
         device_id="emulator-5554",
-        start_time=time.time() - 30.0,
-        data_engine_start_time=time.time() - 30.0,
+        start_time=time.time(),
         local_video_path=tmp_path / "recording.mkv",
     )
-    proc = _FakeScrcpyProcess([b"INFO: Recording started to matroska file: y.mkv\n"])
-    before = time.time()
-    with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
-        ok = await controller._start_next_recording_segment(session, (1, 2424, 1080))
-
-    assert ok is True
-    assert session.android_segment_started_at is not None
-    assert session.android_segment_started_at >= before
-    assert session.android_rotation == 1
-    assert session.local_video_path == tmp_path / "recording_001.mkv"
+    with patch(
+        "artemis.controllers.unified_controller.start_recording",
+        AsyncMock(side_effect=RuntimeError("no frame")),
+    ):
+        assert not await controller._start_next_recording_segment(session, None)
+    assert not session.is_active
+    assert "no frame" in session.errors[0]
+    mock_ctx.data_engine.record_video_failure.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -787,7 +720,7 @@ async def test_stop_recording_passes_session_offsets_to_manifest(mock_ctx, tmp_p
         ],
         android_segment_index=1,
         android_segment_started_at=recording_t0 + 11.5,
-        process=MagicMock(returncode=None, terminate=MagicMock(), wait=AsyncMock()),
+        process=MagicMock(returncode=None, warning=None, terminate=MagicMock(), wait=AsyncMock()),
     )
     set_active_session("emulator-5554", session)
 
@@ -834,3 +767,32 @@ def test_segment_session_offsets_without_data_engine_anchor(tmp_path):
     assert offsets[tmp_path / "recording_001.mp4"] == 7.5
     # An emergency fallback remux has no record; it starts at the recording anchor.
     assert offsets[fallback] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_start_persistence_error_reaps_owned_recorder(mock_ctx, tmp_path):
+    controller = UnifiedMobileController(mock_ctx)
+    remove_active_session("emulator-5554")
+    process = MagicMock(
+        returncode=None,
+        warning=None,
+        output_path=tmp_path / "recording.mkv",
+        first_frame_at=time.time(),
+        spawned_at=time.time() - 1,
+    )
+    mock_ctx.data_engine.record_video_start.side_effect = RuntimeError("database unavailable")
+    with (
+        patch(
+            "artemis.controllers.unified_controller.start_recording",
+            AsyncMock(return_value=process),
+        ),
+        patch(
+            "artemis.controllers.unified_controller.get_android_display_state",
+            AsyncMock(return_value=None),
+        ),
+        patch.object(controller, "_stop_scrcpy", AsyncMock()) as stop,
+    ):
+        result = await controller.start_video_recording(tmp_path)
+    assert not result.success
+    stop.assert_awaited_once_with(process)
+    assert get_active_session("emulator-5554") is None

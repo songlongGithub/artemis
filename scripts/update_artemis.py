@@ -34,6 +34,10 @@ TESTS = [
     "tests/unit/agents/test_local_model_routing.py",
     "tests/unit/test_personal_fork_scripts.py",
     "tests/unit/test_scrcpy_build.py",
+    "tests/unit/test_recording_process.py",
+    "tests/unit/test_unified_controller_video.py",
+    "tests/unit/utils/test_video_manifest.py",
+    "tests/unit/admin_console/test_media_recording_lifecycle.py",
     "tests/unit/runtime/test_trace_retention.py",
 ]
 

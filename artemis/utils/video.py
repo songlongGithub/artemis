@@ -36,11 +36,6 @@ from third_party.mobile_use.utils.logger import get_logger
 logger = get_logger(__name__)
 
 ANDROID_RECORDING_SEGMENT_SECONDS = 1800
-# The recording marker closely tracks the first frame; startup measurements
-# put the fallback near three quarters of a second after process creation.
-SCRCPY_RECORDING_STARTED_MARKER = "Recording started"
-SCRCPY_STARTUP_FALLBACK_SECONDS = 0.75
-SCRCPY_STARTUP_TIMEOUT_SECONDS = 6.0
 # Ignore small timing differences at segment boundaries.
 TIMELINE_GAP_EPSILON_SECONDS = 0.05
 
@@ -77,40 +72,14 @@ def build_scrcpy_record_command(
 
 
 async def await_scrcpy_first_frame(
-    process: Any,
-    spawned_at: float,
-    *,
-    timeout: float = SCRCPY_STARTUP_TIMEOUT_SECONDS,
+    process: Any, spawned_at: float, *, timeout: float = 8.0
 ) -> float:
-    """Estimate when the first frame of a scrcpy recording reached the host."""
-    fallback = spawned_at + SCRCPY_STARTUP_FALLBACK_SECONDS
-    reader = getattr(process, "stdout", None)
-    if not isinstance(reader, asyncio.StreamReader):
-        await asyncio.sleep(0.8)
-        return fallback
+    """Require a real frame; file-open markers and guessed delays are not readiness."""
+    from artemis.runtime.recording_process import RecorderProcess
 
-    deadline = time.monotonic() + timeout
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            logger.warning(
-                f"scrcpy did not report '{SCRCPY_RECORDING_STARTED_MARKER}' within "
-                f"{timeout:.1f}s; assuming the first frame at spawn + "
-                f"{SCRCPY_STARTUP_FALLBACK_SECONDS:.2f}s"
-            )
-            return fallback
-        try:
-            line = await asyncio.wait_for(reader.readline(), timeout=remaining)
-        except TimeoutError:
-            continue
-        if not line:
-            try:
-                await asyncio.wait_for(process.wait(), timeout=1.0)
-            except (AttributeError, ProcessLookupError, TimeoutError):
-                pass
-            return fallback
-        if SCRCPY_RECORDING_STARTED_MARKER in line.decode(errors="replace"):
-            return max(spawned_at, time.time())
+    if not isinstance(process, RecorderProcess):
+        raise TypeError("Recording readiness requires an owned RecorderProcess")
+    return await process.first_frame(timeout)
 
 
 def is_ffmpeg_installed() -> bool:
