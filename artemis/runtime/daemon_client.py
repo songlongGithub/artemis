@@ -182,7 +182,11 @@ def ensure_daemon_running(
 
     Returns:
         (True, base_url) if Daemon is accessible.
-        (False, None) if standalone mode is forced or Daemon could not be reached.
+        (False, None) if standalone mode is forced or the spawned process exited.
+
+    Raises:
+        RuntimeError: The daemon is still starting at timeout. No standalone
+            runner may be launched alongside its startup cleanup.
     """
     if is_standalone_forced():
         return False, None
@@ -191,7 +195,7 @@ def ensure_daemon_running(
         return True, f"http://{host}:{port}"
 
     # Auto-spawn Daemon in background
-    spawn_daemon(host, port)
+    proc = spawn_daemon(host, port)
 
     if not wait_ready:
         return True, f"http://{host}:{port}"
@@ -203,7 +207,12 @@ def ensure_daemon_running(
         if is_daemon_running(host, port):
             return True, f"http://{host}:{port}"
 
-    logger.warning(f"Daemon did not respond within {timeout}s. Falling back to standalone mode.")
+    if proc is not None and proc.poll() is None:
+        raise RuntimeError(
+            f"Artemis Daemon is still starting after {timeout}s (PID {proc.pid}); "
+            "no task was submitted. Retry after readiness; standalone fallback is blocked."
+        )
+    logger.warning(f"Daemon could not start within {timeout}s. Falling back to standalone mode.")
     return False, None
 
 

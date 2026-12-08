@@ -371,7 +371,9 @@ async def test_mobile_get_device_state_hierarchy_without_ocr():
 
 @pytest.mark.asyncio
 async def test_mobile_inspect_trace_invalid_action():
-    res = await mobile_inspect_trace(action="invalid_action", trace_id="trace-123")
+    # Exercise dispatch without depending on a production trace DB existing.
+    with patch("mcp_server.tools.inspect_trace.os.path.exists", return_value=True):
+        res = await mobile_inspect_trace(action="invalid_action", trace_id="trace-123")
     assert "error" in res
     assert "not supported" in res["message"]
 
@@ -655,3 +657,65 @@ async def test_mobile_inspect_trace_search_uses_the_shared_history_search(temp_t
 
     empty = await mobile_inspect_trace(action="search", trace_id=trace_id)
     assert empty["error"] == "Missing parameter"
+
+
+def test_lost_handoff_stops_worker_and_reports_failure(temp_trace_env):
+    process = MagicMock(pid=12345)
+    with (
+        patch("mcp_server.tools.task_runner.DeviceExecutionLock.reserve", return_value="lost"),
+        patch(
+            "mcp_server.tools.task_runner.DeviceExecutionLock.transfer_reservation",
+            return_value=False,
+        ),
+        patch("mcp_server.tools.task_runner.DeviceExecutionLock.cancel_reservation") as cancel,
+        patch("subprocess.Popen", return_value=process),
+        patch("mcp_server.tools.task_runner._kill_process_tree") as stop,
+        patch("mcp_server.tools.task_runner._start_spawn_watchdog") as watchdog,
+    ):
+        result = mobile_run_task("Read settings")
+    assert result["status"] == "failed"
+    assert trace_store.read_status(result["trace_id"])["status"] == "failed"
+    stop.assert_called_once_with(12345)
+    cancel.assert_called_once_with("lost")
+    watchdog.assert_not_called()
+
+
+def test_starting_daemon_rejects_without_reserving_or_spawning(temp_trace_env, monkeypatch):
+    monkeypatch.delenv("ARTEMIS_STANDALONE")
+    with (
+        patch(
+            "mcp_server.tools.task_runner.ensure_daemon_running",
+            side_effect=RuntimeError("still starting"),
+        ),
+        patch("mcp_server.tools.task_runner.DeviceExecutionLock.reserve") as reserve,
+        patch("subprocess.Popen") as spawn,
+    ):
+        result = mobile_run_task("Read settings")
+    assert result["status"] == "failed"
+    assert trace_store.read_status(result["trace_id"])["status"] == "failed"
+    reserve.assert_not_called()
+    spawn.assert_not_called()
+
+
+def test_adb_remote_transport_is_passed_to_worker_unchanged(temp_trace_env):
+    serial = "10.250.17.27:31234"
+    with (
+        patch("mcp_server.tools.task_runner._validate_device_serial", return_value=None),
+        patch(
+            "mcp_server.tools.task_runner.DeviceExecutionLock.reserve", return_value="remote-ticket"
+        ) as reserve,
+        patch(
+            "mcp_server.tools.task_runner.DeviceExecutionLock.transfer_reservation",
+            return_value=True,
+        ),
+        patch("subprocess.Popen", return_value=MagicMock(pid=12345)) as spawn,
+        patch("mcp_server.tools.task_runner._start_spawn_watchdog"),
+    ):
+        result = mobile_run_task("Read settings using the caller lease", device_serial=serial)
+    assert result["status"] == "pending"
+    assert result["device_serial"] == serial
+    assert reserve.call_args.kwargs["device_id"] == serial
+    cmd = spawn.call_args.args[0]
+    assert cmd[cmd.index("--device-serial") + 1] == serial
+    assert spawn.call_args.kwargs["env"]["ADB_DEVICE_SERIAL"] == serial
+    assert spawn.call_args.kwargs["env"]["ARTEMIS_DEVICE_ID"] == serial

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache, wraps
 import json
 import os
 from pathlib import Path
@@ -26,8 +27,26 @@ import time
 from typing import Any
 import uuid
 
+from filelock import FileLock
+
 from artemis.config.paths import get_temp_dir
 from artemis.runtime.process_probe import pid_is_alive
+
+
+@lru_cache(maxsize=32)
+def _transaction_lock(directory: str, pid: int) -> FileLock:
+    # Reuse the same reentrant object within a process, including nested probes.
+    # The PID key keeps forked children from inheriting a parent's lock counter.
+    return FileLock(str(Path(directory) / "queue.guard"), timeout=15)
+
+
+def _serialized(method):
+    @wraps(method)
+    def wrapped(*args, **kwargs):
+        with _transaction_lock(str(get_temp_dir("device-locks")), os.getpid()):
+            return method(*args, **kwargs)
+
+    return wrapped
 
 
 class DeviceBusyError(RuntimeError):
@@ -52,6 +71,7 @@ class DeviceLockOwner:
     session_id: str | None = None
     ingress: str | None = None
     lock_scope: str | None = None
+    claimed: bool = False
 
     @classmethod
     def from_dict(cls, value: dict) -> DeviceLockOwner:
@@ -64,6 +84,7 @@ class DeviceLockOwner:
             acquired_at=str(value.get("acquired_at", "unknown time")),
             session_id=(str(value["session_id"]) if value.get("session_id") is not None else None),
             ingress=(str(value["ingress"]) if value.get("ingress") is not None else None),
+            claimed=bool(value.get("claimed", False)),
             lock_scope=(str(value["lock_scope"]) if value.get("lock_scope") is not None else None),
         )
 
@@ -208,8 +229,12 @@ class DeviceExecutionLock:
                 name = process.name().lower()
                 cmdline = " ".join(process.cmdline()).lower()
                 return any(k in name or k in cmdline for k in ("python", "artemis", "pytest"))
-            except Exception:
+            except psutil.AccessDenied:
+                return True
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
                 return False
+            except Exception:
+                return True
         return pid_is_alive(owner.pid, owner.process_created_at)
 
     @staticmethod
@@ -220,6 +245,7 @@ class DeviceExecutionLock:
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
             return None
 
+    @_serialized
     def _remove_stale_lock(self) -> bool:
         owner = self._read_owner(self.path)
         if owner is not None:
@@ -376,6 +402,7 @@ class DeviceExecutionLock:
         ]
 
     @classmethod
+    @_serialized
     def reserve(
         cls,
         description: str = "Artemis task",
@@ -412,6 +439,7 @@ class DeviceExecutionLock:
         raise DeviceBusyError("Could not reserve a position in the Artemis device queue.")
 
     @classmethod
+    @_serialized
     def cancel_reservation(cls, token: str | None) -> bool:
         """Remove a pending queue ticket. Active execution leases are untouched."""
         if not token:
@@ -428,6 +456,7 @@ class DeviceExecutionLock:
         return removed
 
     @classmethod
+    @_serialized
     def transfer_reservation(
         cls,
         token: str,
@@ -446,7 +475,17 @@ class DeviceExecutionLock:
         matches = list(queue_dir.glob(f"*-{token}.wait"))
         path = min(matches, default=None)
         if path is None:
+            owner = cls.get_active_owner(device_id, lock_scope=lock_scope)
+            return bool(
+                owner and session_id and owner.pid == pid and owner.session_id == session_id
+            )
+        current = cls._read_owner(path)
+        if current is None:
             return False
+        if current.claimed:
+            # A fast worker can claim before Popen returns to its parent. Never
+            # overwrite its concrete target or revive a cancelled reservation.
+            return current.pid == pid and current.session_id == session_id
         try:
             import psutil
 
@@ -476,6 +515,7 @@ class DeviceExecutionLock:
         matches = list(self.queue_dir.glob(f"*-{self.queue_ticket}.wait"))
         return min(matches, default=None)
 
+    @_serialized
     def _claim_or_create_queue_ticket(self) -> Path:
         self.queue_dir.mkdir(parents=True, exist_ok=True)
         if self.queue_ticket:
@@ -483,6 +523,11 @@ class DeviceExecutionLock:
             if path is None:
                 raise DeviceBusyError(
                     "The Artemis queue reservation was cancelled or expired before execution."
+                )
+            current = self._read_owner(path)
+            if current is not None and current.claimed and current.pid != os.getpid():
+                raise DeviceBusyError(
+                    "The Artemis queue reservation was claimed by another worker."
                 )
             payload = self._owner_payload(
                 self.queue_ticket,
@@ -492,6 +537,7 @@ class DeviceExecutionLock:
                 ingress=self.ingress,
                 lock_scope=self.lock_scope,
             )
+            payload["claimed"] = True
             if not self._atomic_write_json(path, payload):
                 raise DeviceBusyError(
                     "The Artemis queue reservation could not be claimed (ticket rewrite failed)."
@@ -510,6 +556,7 @@ class DeviceExecutionLock:
             raise DeviceBusyError("The Artemis device queue ticket could not be created.")
         return path
 
+    @_serialized
     def _remove_stale_queue_entries(self) -> int:
         removed = 0
         if not self.queue_dir.exists():
@@ -533,6 +580,7 @@ class DeviceExecutionLock:
                 pass
         return removed
 
+    @_serialized
     def _try_acquire_owner_lock(self) -> bool:
         owner_payload = self._owner_payload(
             self.token,
@@ -615,98 +663,73 @@ class DeviceExecutionLock:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     raise DeviceBusyError("Waiting for the Artemis device queue was cancelled.")
-                self._remove_stale_queue_entries()
+                # Never hold the transaction while sleeping: workers, cancellation
+                # and daemon startup cleanup must all be able to make progress.
+                with _transaction_lock(str(get_temp_dir("device-locks")), os.getpid()):
+                    self._remove_stale_queue_entries()
+                    if not self._queue_path.exists():
+                        raise DeviceBusyError("The Artemis queue reservation was cancelled.")
+                    active = self.get_active_owners()
 
-                if not self._queue_path.exists():
-                    raise DeviceBusyError("The Artemis queue reservation was cancelled.")
-
-                # 1. Check global concurrency limit if configured (> 0)
-                if effective_concurrency > 0:
-                    active_owners = self.get_active_owners()
-                    active_other_owners = [
-                        o
-                        for o in active_owners.values()
-                        if not (
-                            o.pid == os.getpid()
+                    def reentrant(owner: DeviceLockOwner) -> bool:
+                        return bool(
+                            owner.pid == os.getpid()
                             and (
-                                (self.session_id and o.session_id == self.session_id)
-                                or o.token == self.token
+                                (self.session_id and owner.session_id == self.session_id)
+                                or owner.token == self.token
                             )
                         )
-                    ]
-                    if len(active_other_owners) >= effective_concurrency:
-                        if not blocking:
-                            owner_desc = (
-                                active_other_owners[0].description
-                                if active_other_owners
-                                else "active task"
-                            )
-                            raise DeviceBusyError(
-                                f"Global task concurrency limit ({effective_concurrency}) reached ({owner_desc})."
-                            )
-                        if timeout is not None and time.monotonic() - started_at >= timeout:
-                            raise DeviceBusyError(
-                                f"Timed out waiting for a concurrency slot after {timeout:.1f}s."
-                            )
-                        time.sleep(max(0.01, poll_interval))
-                        continue
 
-                # 2. Determine FIFO eligibility for this specific device
-                all_wait_files = sorted(self.queue_dir.glob("*.wait"))
-                if effective_concurrency == 1:
-                    # In strict serial mode, global FIFO applies; re-entrant parent processes are always eligible
-                    active_owners = self.get_active_owners()
-                    is_reentrant = any(
-                        o.pid == os.getpid()
-                        and (
-                            (self.session_id and o.session_id == self.session_id)
-                            or o.token == self.token
+                    others = [owner for owner in active.values() if not reentrant(owner)]
+                    at_limit = effective_concurrency > 0 and len(others) >= effective_concurrency
+                    all_wait_files = sorted(self.queue_dir.glob("*.wait"))
+                    if effective_concurrency == 1:
+                        eligible = any(reentrant(owner) for owner in active.values()) or bool(
+                            all_wait_files and all_wait_files[0] == self._queue_path
                         )
-                        for o in active_owners.values()
-                    )
-                    is_eligible = is_reentrant or bool(
-                        all_wait_files and all_wait_files[0] == self._queue_path
-                    )
-                else:
-                    # In multi-device parallel mode, per-device FIFO applies.
-                    # Unclaimed pending/any tickets are parked on at most one
-                    # idle device instead of gating the head of every device's
-                    # queue (see _build_device_queue).
-                    device_queue = self._build_device_queue(
-                        all_wait_files,
-                        target_lock_id=self.clean_device_id,
-                        target_scope=self.lock_scope,
-                    )
-                    is_eligible = bool(device_queue and device_queue[0] == self._queue_path)
-
-                if is_eligible and self._try_acquire_owner_lock():
-                    self._safe_unlink(self._queue_path)
-                    self._queue_path = None
-                    return
-
-                if not blocking:
+                    else:
+                        device_queue = self._build_device_queue(
+                            all_wait_files,
+                            target_lock_id=self.clean_device_id,
+                            target_scope=self.lock_scope,
+                        )
+                        eligible = bool(device_queue and device_queue[0] == self._queue_path)
+                    if not at_limit and eligible and self._try_acquire_owner_lock():
+                        self._safe_unlink(self._queue_path)
+                        self._queue_path = None
+                        return
                     owner = self._read_owner(self.path)
                     owner_text = (
                         f"PID {owner.pid} ({owner.description}, since {owner.acquired_at})"
                         if owner is not None
                         else "an earlier queued task"
                     )
+                if not blocking:
+                    if at_limit:
+                        raise DeviceBusyError(
+                            f"Global task concurrency limit ({effective_concurrency}) reached ({others[0].description})."
+                        )
                     raise DeviceBusyError(
                         f"Device '{self.device_id}' is already controlled by {owner_text}."
                     )
                 if timeout is not None and time.monotonic() - started_at >= timeout:
+                    if at_limit:
+                        raise DeviceBusyError(
+                            f"Timed out waiting for a concurrency slot after {timeout:.1f}s."
+                        )
                     raise DeviceBusyError(
                         f"Timed out waiting for the Artemis device queue after {timeout:.1f}s."
                     )
                 time.sleep(max(0.01, poll_interval))
         except BaseException:
             if self._queue_path is not None:
-                self._safe_unlink(self._queue_path)
+                self.cancel_reservation(self.queue_ticket)
                 self._queue_path = None
                 if not self._initial_queue_ticket:
                     self.queue_ticket = None
             raise
 
+    @_serialized
     def release(self) -> None:
         if not self._acquired:
             return
@@ -726,6 +749,7 @@ class DeviceExecutionLock:
             self._acquired = False
 
     @classmethod
+    @_serialized
     def _get_active_owner_for_path(cls, path: Path) -> DeviceLockOwner | None:
         owner = None
         for attempt in range(3):
@@ -750,6 +774,7 @@ class DeviceExecutionLock:
         return None
 
     @classmethod
+    @_serialized
     def get_active_owners(cls) -> dict[str, DeviceLockOwner]:
         """Return a mapping of clean_device_id -> live DeviceLockOwner across all devices."""
         lock_dir = get_temp_dir("device-locks")
@@ -787,6 +812,7 @@ class DeviceExecutionLock:
         return active_map
 
     @classmethod
+    @_serialized
     def get_active_owner(
         cls,
         device_id: str | None = None,
@@ -821,6 +847,7 @@ class DeviceExecutionLock:
         return None
 
     @classmethod
+    @_serialized
     def get_queued_tasks(cls, device_id: str | None = None) -> list[dict[str, Any]]:
         """Return all live pending queue tickets across all devices in FIFO order."""
         lock_dir = get_temp_dir("device-locks")
@@ -928,6 +955,7 @@ class DeviceExecutionLock:
         return None
 
     @classmethod
+    @_serialized
     def annotate_active_owner(
         cls,
         *,
@@ -963,6 +991,7 @@ class DeviceExecutionLock:
         return cls._atomic_write_json(path, payload)
 
     @classmethod
+    @_serialized
     def cleanup_stale_locks(cls, device_id: str | None = None) -> int:
         """Remove execution leases and queue tickets whose owners are gone."""
         removed = 0

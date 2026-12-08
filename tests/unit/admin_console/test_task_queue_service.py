@@ -1111,3 +1111,36 @@ async def test_enqueue_tasks_debounces_rapid_identical_submissions():
         )
         assert len(state.queue_items) == 1
         assert res2["enqueued_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_handoff_terminates_worker_and_cancels_ticket():
+    process = MagicMock(pid=12345, returncode=None)
+    task = {
+        "session_id": "lost-handoff",
+        "goal": "Read settings",
+        "queue_ticket": "lost",
+        "device_serial": "phone",
+    }
+    with (
+        patch.object(TaskQueueService, "_begin_task_run"),
+        patch.object(TaskQueueService, "_build_worker_invocation", return_value=(["python"], {})),
+        patch("asyncio.create_subprocess_exec", AsyncMock(return_value=process)),
+        patch(
+            "apps.admin_console.services.task_queue_service.DeviceExecutionLock.transfer_reservation",
+            return_value=False,
+        ),
+        patch(
+            "apps.admin_console.services.task_queue_service.DeviceExecutionLock.cancel_reservation"
+        ) as cancel,
+        patch.object(TaskQueueService, "_terminate_worker_process", AsyncMock()) as stop,
+        patch.object(
+            TaskQueueService, "_persist_terminal_session_status", AsyncMock(return_value="failed")
+        ) as persist,
+        patch.object(TaskQueueService, "_announce_session_end"),
+        patch.object(TaskQueueService, "_release_run_slot"),
+    ):
+        await TaskQueueService._execute_task_item(task)
+    stop.assert_awaited_once_with(process)
+    cancel.assert_called_once_with("lost")
+    persist.assert_awaited_once_with("lost-handoff", returncode=1, manual_stop=False)

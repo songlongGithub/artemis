@@ -200,3 +200,24 @@ def test_stop_task_on_daemon():
     mock_resp.read.return_value = b'{"status": "no_running_task"}'
     with patch("urllib.request.urlopen", return_value=mock_resp):
         assert stop_task_on_daemon("non-existent-sess") is False
+
+
+def test_cold_daemon_does_not_allow_parallel_standalone(monkeypatch):
+    process = MagicMock(pid=1234)
+    process.poll.return_value = None
+    with (
+        patch("artemis.runtime.daemon_client.is_daemon_running", return_value=False),
+        patch("artemis.runtime.daemon_client.spawn_daemon", return_value=process),
+    ):
+        with pytest.raises(RuntimeError, match="still starting.*standalone fallback is blocked"):
+            ensure_daemon_running(timeout=0, wait_ready=True)
+
+
+def test_exited_daemon_allows_standalone_fallback():
+    process = MagicMock()
+    process.poll.return_value = 1
+    with (
+        patch("artemis.runtime.daemon_client.is_daemon_running", return_value=False),
+        patch("artemis.runtime.daemon_client.spawn_daemon", return_value=process),
+    ):
+        assert ensure_daemon_running(timeout=0, wait_ready=True) == (False, None)

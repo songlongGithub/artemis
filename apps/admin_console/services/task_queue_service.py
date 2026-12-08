@@ -607,9 +607,8 @@ class TaskQueueService:
                 lock_scope=target.lock_scope,
             )
             if not transferred:
-                print(
-                    f"[QueueWorker] Could not transfer queue ticket {queue_ticket} to worker"
-                    f" pid {proc.pid}; the worker will queue a fresh ticket itself."
+                raise RuntimeError(
+                    f"Could not transfer queue ticket {queue_ticket} to worker pid {proc.pid}."
                 )
 
     @classmethod
@@ -884,6 +883,9 @@ class TaskQueueService:
                 await cls._terminate_worker_process(proc)
             raise
         except Exception:
+            if proc is not None and proc.returncode is None:
+                await cls._terminate_worker_process(proc)
+            DeviceExecutionLock.cancel_reservation(task_item.get("queue_ticket"))
             logger.exception(f"[QueueWorker] Unexpected error executing task [{sess_id}]")
             # A spawn failure must also leave a terminal session status.
             if sess_id:

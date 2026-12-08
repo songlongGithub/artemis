@@ -267,6 +267,12 @@ def mobile_run_task(
           If omitted, an available device is selected automatically. When
           several devices are attached, confirm the target with the user first
           (`adb devices -l` lists serials and authorization states).
+          For ADB Remote, keep the caller's existing lease, connect its authorized
+          ADB transport first, and pass that exact transport endpoint here (or
+          its USB serial for a locally attached phone). The caller must renew
+          the remote lease about every 20 seconds while queued or running.
+          Artemis does not renew or release that external lease; after task
+          completion the caller can continue with device_use on the same lease.
         verification_level: Optional, Pro only. Coarse Checker preset: `"off"`
           (no audit; the Operator self-reports), `"final"` (one exit review
           against the goal, the default), `"checkpoints"` (every plan
@@ -311,7 +317,7 @@ def mobile_run_task(
     # 3. Dispatch via unified Artemis Daemon scheduler if available (unless standalone forced)
     if os.environ.get("ARTEMIS_STANDALONE") != "1":
         try:
-            is_running, base_url = ensure_daemon_running(timeout=2.0, wait_ready=True)
+            is_running, base_url = ensure_daemon_running(timeout=15.0, wait_ready=True)
             if is_running:
                 resp = submit_task_to_daemon(
                     goal=task_desc,
@@ -425,6 +431,7 @@ def mobile_run_task(
                 }
         except Exception as exc:
             logging.getLogger("mcp_server").warning(f"Daemon dispatch failed: {exc}")
+            trace_store.update_trace_status(trace_id, "failed", error=str(exc))
             return {
                 "trace_id": trace_id,
                 "status": "failed",
@@ -502,11 +509,13 @@ def mobile_run_task(
         if device_serial:
             transfer_kwargs["device_id"] = device_serial
 
-        DeviceExecutionLock.transfer_reservation(
+        if not DeviceExecutionLock.transfer_reservation(
             queue_ticket,
             proc.pid,
             **transfer_kwargs,
-        )
+        ):
+            _kill_process_tree(proc.pid)
+            raise RuntimeError("Queue reservation handoff failed; the worker was stopped.")
 
         # 5. Record the PID of the spawned subprocess
         status_data = trace_store.read_status(trace_id)
@@ -527,7 +536,8 @@ def mobile_run_task(
         response_dict: dict[str, Any] = {
             "trace_id": trace_id,
             "device_serial": device_serial or "auto-select",
-            "message": "Successfully started background task.",
+            "status": "pending",
+            "message": "Background worker launched; waiting for device reservation claim.",
             "stdout_log": stdout_log_path,
             "stderr_log": stderr_log_path,
         }

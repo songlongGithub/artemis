@@ -18,6 +18,13 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 UPDATER_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 TESTS = [
+    "tests/unit/runtime/test_queue_handoff.py",
+    "tests/unit/runtime/test_daemon_client.py",
+    "tests/unit/mcp/test_mcp_tools.py",
+    "tests/unit/mcp/test_spawn_watchdog.py",
+    "tests/unit/mcp/test_background_task_runner.py",
+    "tests/unit/admin_console/test_task_queue_service.py",
+    "tests/unit/runtime/test_device_lock.py",
     "tests/unit/mcp/test_diagnose_tool.py",
     "tests/unit/config/test_optional_llm_roles.py",
     "tests/unit/agents/test_local_model_routing.py",

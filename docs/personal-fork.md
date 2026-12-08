@@ -153,3 +153,41 @@ The selected commit must contain the deployment `main`; uncommitted files from
 other worktrees are never included. `--repo /absolute/deployment/checkout` allows
 running the script from a development worktree while keeping deployment pinned
 to its own clean `main`.
+
+## Queue reservation handoff and ADB Remote
+
+Queue reservation creation, transfer, claim, cancellation, acquisition and stale
+cleanup share a reentrant cross-process `queue.guard` transaction. Cleanup never
+uses a snapshot taken before a concurrent transfer. The guard is not a device
+owner record and is not removed by stale-lock cleanup. A cancelled inherited
+ticket fails explicitly; neither transfer nor claim creates a replacement.
+A late parent handoff recognizes the same worker's claim and does not overwrite
+its device binding. An unsuccessful handoff stops that worker and records failure.
+Standalone responses describe launch as pending, not proof of device execution.
+
+MCP waits up to 15 seconds for a cold daemon. If the spawned daemon is still
+starting, the request fails with no task submitted; it does not launch a parallel
+standalone worker. Once readiness succeeds, submit again. Explicit standalone
+mode remains supported.
+
+For an ADB Remote handoff, the caller keeps its existing MCP-session lease:
+
+1. Acquire an available phone through ADB Remote. For native ADB, authorize the
+   local server public key with `device_adb_connect`, connect to its returned
+   transport endpoint, and verify `adb devices -l` identifies the intended phone.
+2. Pass that exact attached transport as `mobile_run_task(device_serial=...)`.
+   For a locally attached shared USB phone, pass its USB serial instead. The
+   worker inherits that serial; do not pass an ADB-server socket as a device.
+3. Keep renewing the original ADB Remote lease about every 20 seconds while
+   waiting in the Artemis queue or running. Artemis's local FIFO reservation
+   does not extend or replace the external lease and cannot acquire a lease
+   owned by another MCP session.
+4. Poll task status, inspect the trace and verify the final screen. The caller
+   can continue using `device_use` under the same lease after Artemis releases
+   its local execution lock. Release the external lease when all work finishes.
+
+`test_queue_handoff.py` covers concurrent startup cleanup and transfer with
+threads and a real child process. Admission, cancellation, worker failure and
+explicit ADB transport forwarding are included in deployment regression checks.
+Restart idle long-lived daemon/MCP processes after deployment so every cleanup
+participant uses the same transaction protocol.

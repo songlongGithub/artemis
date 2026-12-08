@@ -16,6 +16,12 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = [
+    "tests/unit/runtime/test_queue_handoff.py",
+    "tests/unit/runtime/test_daemon_client.py",
+    "tests/unit/mcp/test_mcp_tools.py",
+    "tests/unit/mcp/test_spawn_watchdog.py",
+    "tests/unit/mcp/test_background_task_runner.py",
+    "tests/unit/admin_console/test_task_queue_service.py",
     "tests/unit/test_sync_upstream.py",
     "tests/unit/test_personal_fork_scripts.py",
     "tests/unit/test_scrcpy_build.py",
