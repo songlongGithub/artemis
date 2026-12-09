@@ -43,7 +43,12 @@ from artemis.core.diagnostics.readiness import (
     collect_readiness,
     sort_by_fix_order,
 )
-from artemis.core.diagnostics.schema import ProbeResult, ProbeStatus, SystemReadinessReport
+from artemis.core.diagnostics.schema import (
+    DeviceInfo,
+    ProbeResult,
+    ProbeStatus,
+    SystemReadinessReport,
+)
 from artemis.runtime import DeviceExecutionLock, trace_store
 from artemis.runtime.helper_manager import helper_manager
 from artemis.utils.credentials_validator import validate_api_key
@@ -156,8 +161,18 @@ def _compact_host(metadata: dict[str, Any]) -> dict[str, Any]:
     return host
 
 
-def _compact_device(report: SystemReadinessReport) -> dict[str, Any] | None:
+def _compact_device(
+    report: SystemReadinessReport, requested_device: str | None
+) -> dict[str, Any] | None:
+    """Render this request's device without changing the shared default selection."""
     device = report.active_device
+    if requested_device:
+        adb_result = _find(report.probes, "android_adb")
+        devices = (adb_result.metadata.get("devices") if adb_result else None) or []
+        selected = next((d for d in devices if d.get("serial") == requested_device), None)
+        if selected is None:
+            return None
+        device = DeviceInfo.model_validate(selected)
     if device is None:
         return None
     return {
@@ -1239,7 +1254,7 @@ async def mobile_diagnose(
         device_probe=device_probe,
         accessibility_helper=accessibility_helper,
     )
-    device = _compact_device(report)
+    device = _compact_device(report, requested_device)
     if device is not None and accessibility_helper is not None:
         device["accessibility_helper"] = accessibility_helper
     env_file = host.metadata.get("env_file")

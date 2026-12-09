@@ -700,6 +700,67 @@ def test_requested_device_attached_and_ready_stays_ready(temp_trace_env):
     assert result["verdict"] == "ready"
 
 
+@pytest.mark.parametrize("state", ["device", "offline", "unauthorized"])
+@pytest.mark.parametrize("has_default", [True, False])
+def test_requested_device_summary_matches_helper_and_probe(temp_trace_env, state, has_default):
+    probes = _healthy_probes()
+    default = DeviceInfo(
+        serial="pixel-1", model="Default phone", android_version="15", is_locked=False
+    )
+    target = DeviceInfo(
+        serial="pixel-2", state=state, model="Target phone", android_version="17", is_locked=None
+    )
+    probes[5].metadata["devices"] = [default.model_dump(), target.model_dump()]
+    report = _report(probes, active_device=default if has_default else None)
+    smoke = AsyncMock(return_value={**_smoke_ok(), "serial": "pixel-2"})
+
+    result = _run(probes, report=report, smoke=smoke, device_serial=" pixel-2 ", probe_device=True)
+
+    assert result["device"]["serial"] == result["device_probe"]["serial"] == "pixel-2"
+    assert result["device"]["state"] == state
+    assert result["device"]["model"] == "Target phone"
+    assert result["device"]["android_version"] == "17"
+    assert result["device"]["is_locked"] is None
+    if state == "device":
+        assert result["verdict"] == "ready"
+        assert result["device"]["accessibility_helper"]["serial"] == "pixel-2"
+        result["_fake_helper"].status.assert_called_once_with("pixel-2")
+        smoke.assert_awaited_once_with("pixel-2")
+    else:
+        assert result["verdict"] == "blocked"
+        assert "accessibility_helper" not in result["device"]
+        result["_fake_helper"].status.assert_not_called()
+        smoke.assert_not_awaited()
+
+
+def test_missing_requested_device_never_reports_default_device(temp_trace_env):
+    probes = _healthy_probes()
+    report = _report(probes, active_device=DeviceInfo(serial="pixel-1", model="Default phone"))
+    smoke = AsyncMock()
+
+    result = _run(probes, report=report, smoke=smoke, device_serial="missing", probe_device=True)
+
+    assert result["verdict"] == "blocked"
+    assert result["device"] is None
+    assert result["device_probe"]["serial"] == "missing"
+    result["_fake_helper"].status.assert_not_called()
+    smoke.assert_not_awaited()
+
+
+def test_explicit_diagnosis_does_not_change_later_default_summary(temp_trace_env):
+    probes = _healthy_probes()
+    default = DeviceInfo(serial="pixel-1", model="Default phone")
+    probes[5].metadata["devices"].append({"serial": "pixel-2", "state": "device"})
+    report = _report(probes, active_device=default)
+
+    selected = _run(probes, report=report, device_serial="pixel-2")
+    following = _run(probes, report=report)
+
+    assert selected["device"]["serial"] == "pixel-2"
+    assert following["device"]["serial"] == "pixel-1"
+    assert following["device"]["model"] == "Default phone"
+
+
 def test_multiple_ready_devices_ask_user_to_choose(temp_trace_env):
     probes = _healthy_probes()
     probes[5].metadata["devices"].append({"serial": "pixel-2", "state": "device"})
