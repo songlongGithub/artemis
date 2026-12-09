@@ -316,6 +316,25 @@ async def test_busy_guard_matches_scoped_lock_keys(patch_controller, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_probe_scope_matches_the_selected_adb_instance(patch_controller, monkeypatch):
+    controller = patch_controller(AsyncMock(return_value=_screen_data([{"text": "x"}])))
+    default_scope = "tcp:127.0.0.1:5037"
+    isolated_scope = "tcp:127.0.0.1:5050"
+    owner = SimpleNamespace(description="running on default ADB", pid=1234)
+    owner_lookup = MagicMock(
+        side_effect=lambda serial, lock_scope: owner if lock_scope == default_scope else None
+    )
+    monkeypatch.setattr(DeviceExecutionLock, "get_active_owner", owner_lookup)
+
+    default = await smoke_test_device(SERIAL, lock_scope=default_scope)
+    isolated = await smoke_test_device(SERIAL, lock_scope=isolated_scope)
+
+    assert not default["ok"] and "busy" in default["error"]
+    assert isolated["ok"] and isolated["serial"] == SERIAL
+    assert controller.calls == [SERIAL]
+
+
+@pytest.mark.asyncio
 async def test_busy_guard_ignores_other_devices(patch_controller, monkeypatch):
     controller = patch_controller(AsyncMock(return_value=_screen_data([{"text": "x"}])))
     monkeypatch.setattr(

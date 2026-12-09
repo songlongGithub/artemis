@@ -30,7 +30,9 @@ import asyncio
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from mcp_server.base import mcp
 from mcp_server.utils import env_utils
@@ -50,6 +52,7 @@ from artemis.core.diagnostics.schema import (
     SystemReadinessReport,
 )
 from artemis.runtime import DeviceExecutionLock, trace_store
+from artemis.runtime.adb_endpoint import AdbEndpoint
 from artemis.runtime.helper_manager import helper_manager
 from artemis.utils.credentials_validator import validate_api_key
 from third_party.mobile_use.utils.logger import get_logger
@@ -261,13 +264,15 @@ def _normalize_serial(value: Any) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]", "_", str(value or "").strip())
 
 
-def _task_state() -> dict[str, list[dict[str, Any]]]:
+def _task_state(lock_scope: str | None = None) -> dict[str, list[dict[str, Any]]]:
     """Compact view of who holds or waits for a device, from the cross-process lock files."""
     active: list[dict[str, Any]] = []
     queued: list[dict[str, Any]] = []
     try:
         seen: set[Any] = set()
         for owner in DeviceExecutionLock.get_active_owners().values():
+            if lock_scope and getattr(owner, "lock_scope", None) not in (None, lock_scope):
+                continue
             token = getattr(owner, "token", id(owner))
             if token in seen:
                 continue
@@ -286,6 +291,8 @@ def _task_state() -> dict[str, list[dict[str, Any]]]:
         logger.debug(f"Could not read active device locks: {exc}")
     try:
         for ticket in DeviceExecutionLock.get_queued_tasks():
+            if lock_scope and ticket.get("adb_endpoint_id") not in (None, lock_scope):
+                continue
             queued.append(
                 {
                     "device": ticket.get("device_id"),
@@ -504,13 +511,15 @@ def _probe_unavailable(serial: str | None, error: str) -> dict[str, Any]:
     }
 
 
-async def _device_smoke_test(device_serial: str | None) -> dict[str, Any]:
+async def _device_smoke_test(
+    device_serial: str | None, *, lock_scope: str | None = None
+) -> dict[str, Any]:
     """Drive the device end to end (screenshot + UI hierarchy) through the shared smoke test."""
-    return await smoke_test_device(device_serial)
+    return await smoke_test_device(device_serial, lock_scope=lock_scope)
 
 
 async def _run_device_probe(
-    adb_result: ProbeResult | None, requested_device: str | None
+    adb_result: ProbeResult | None, requested_device: str | None, lock_scope: str | None = None
 ) -> dict[str, Any]:
     devices = (adb_result.metadata.get("devices") if adb_result else None) or []
     ready = [str(d.get("serial")) for d in devices if d.get("state") == "device"]
@@ -523,6 +532,8 @@ async def _run_device_probe(
         return _probe_unavailable(None, "no authorized device is attached; nothing to probe")
     serial = requested_device or (ready[0] if len(ready) == 1 else None)
     try:
+        if lock_scope:
+            return await _device_smoke_test(serial, lock_scope=lock_scope)
         return await _device_smoke_test(serial)
     except Exception as exc:
         return _probe_unavailable(
@@ -1012,6 +1023,7 @@ async def _run_extras(
     launch_avd: str | None,
     verify_credentials: bool,
     probe_device: bool,
+    lock_scope: str | None = None,
 ) -> dict[str, Any]:
     """Optional, slower work: emulator launch, live key checks, device smoke test, lock state."""
     adb_result = _find(results, "android_adb")
@@ -1024,7 +1036,7 @@ async def _run_extras(
     helper_serial = _helper_target(adb_result, requested_device)
     credentials, device_probe, accessibility_helper = await asyncio.gather(
         _verify_credentials(_find(results, "gemini_api_key")) if verify_credentials else _none(),
-        _run_device_probe(adb_result, requested_device) if probe_device else _none(),
+        _run_device_probe(adb_result, requested_device, lock_scope) if probe_device else _none(),
         asyncio.to_thread(_helper_status, helper_serial) if helper_serial else _none(),
     )
     return {
@@ -1033,7 +1045,7 @@ async def _run_extras(
         "credentials": credentials,
         "device_probe": device_probe,
         "accessibility_helper": accessibility_helper,
-        "tasks": _task_state(),
+        "tasks": _task_state(lock_scope),
     }
 
 
@@ -1133,6 +1145,7 @@ async def mobile_diagnose(
     launch_avd: str | None = None,
     verify_credentials: bool = False,
     probe_device: bool = False,
+    adb_server_port: Annotated[int, Field(strict=True, ge=1, le=65535)] | None = None,
 ) -> dict[str, Any]:
     """Diagnoses why ARTEMIS cannot run tasks from this IDE and returns the fixes.
 
@@ -1180,6 +1193,8 @@ async def mobile_diagnose(
         [{provider, label, valid, message}] per configured key.
       - `device_probe`: null unless probe_device; else {ok, serial,
         elapsed_seconds, screenshot_bytes, element_count, error, fix}.
+      - `adb_server`: present with adb_server_port, identifies the loopback
+        ADB server used for this diagnosis.
       - `fixes_applied`: what `attempt_fix` did ({fix, success, skipped, message}).
       - `logs`: paths to the MCP server logs and the daemon log, recent
         error lines, and the most recent failed task with its error, log
@@ -1214,10 +1229,49 @@ async def mobile_diagnose(
           really start. Use it when the checks pass but tasks still fail on
           the device, or the screen stays black. A failed probe makes the
           verdict "blocked" and lists the fix.
+        adb_server_port: Optional TCP port of an already-running ADB server
+          on 127.0.0.1, such as an isolated ADB server for ADB Remote.
+          Requires device_serial as reported by that server's adb devices -l.
+          Applies only to this diagnosis. Omit for normal ADB selection.
+          Cannot be combined with attempt_fix or launch_avd.
     """
-    fixes_applied: list[dict[str, Any]] = []
     requested_device = device_serial.strip() if device_serial and device_serial.strip() else None
     avd_name = launch_avd.strip() if launch_avd and launch_avd.strip() else None
+    if adb_server_port is not None:
+        if type(adb_server_port) is not int:
+            raise ValueError("adb_server_port must be an integer TCP port.")
+        endpoint = AdbEndpoint.create("127.0.0.1", adb_server_port)
+        if not requested_device:
+            raise ValueError("device_serial is required with adb_server_port.")
+        if attempt_fix or avd_name:
+            raise ValueError("adb_server_port cannot be used with attempt_fix or launch_avd.")
+        from mcp_server.adb_diagnosis import run_on_adb_server
+
+        return await run_on_adb_server(
+            endpoint,
+            requested_device,
+            verify_credentials=verify_credentials,
+            probe_device=probe_device,
+        )
+    return await _diagnose(
+        requested_device,
+        attempt_fix=attempt_fix,
+        avd_name=avd_name,
+        verify_credentials=verify_credentials,
+        probe_device=probe_device,
+    )
+
+
+async def _diagnose(
+    requested_device: str | None,
+    *,
+    attempt_fix: bool = False,
+    avd_name: str | None = None,
+    verify_credentials: bool = False,
+    probe_device: bool = False,
+    lock_scope: str | None = None,
+) -> dict[str, Any]:
+    fixes_applied: list[dict[str, Any]] = []
     try:
         report, host = await asyncio.wait_for(
             collect_readiness(), timeout=DIAGNOSIS_TIMEOUT_SECONDS
@@ -1238,6 +1292,7 @@ async def mobile_diagnose(
                 launch_avd=avd_name,
                 verify_credentials=verify_credentials,
                 probe_device=probe_device,
+                lock_scope=lock_scope,
             ),
             timeout=DIAGNOSIS_TIMEOUT_SECONDS,
         )

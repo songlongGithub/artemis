@@ -199,6 +199,23 @@ explicit ADB transport forwarding are included in deployment regression checks.
 Restart idle long-lived daemon/MCP processes after deployment so every cleanup
 participant uses the same transaction protocol.
 
+### Diagnose a device on a separate ADB server
+
+The same MCP connection can diagnose its normally configured phone with
+`mobile_diagnose(device_serial="<usb-serial>", probe_device=True)` and
+another phone with
+`mobile_diagnose(device_serial="<connected-transport>", probe_device=True, adb_server_port=49152)`.
+Replace 49152 with the port of the running isolated ADB server on
+`127.0.0.1`. The ADB server port selects the local server. The device serial
+selects one transport on it. For ADB Remote, verify the transport's device ID
+and keep the caller's lease alive as described above.
+
+The override covers the diagnosis only. Each routed request uses its own
+process and reports the selected server in `adb_server`. A missing server or
+transport fails without switching to the default ADB server. Use the dedicated
+device-management workflow for repairs and emulator launches. The routed
+diagnosis rejects `attempt_fix` and `launch_avd`.
+
 ## OpenAI API-key route for GPT-6.1 Terra
 
 The default and visual/capsule summary model is

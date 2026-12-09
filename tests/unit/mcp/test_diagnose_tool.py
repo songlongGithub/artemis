@@ -17,7 +17,9 @@
 import asyncio
 from contextlib import ExitStack
 import inspect
+import os
 import shutil
+import sys
 import tempfile
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -409,6 +411,7 @@ def test_tool_signature_and_registration():
     assert sig.parameters["launch_avd"].default is None
     assert sig.parameters["verify_credentials"].default is False
     assert sig.parameters["probe_device"].default is False
+    assert sig.parameters["adb_server_port"].default is None
     doc = mobile_diagnose.__doc__ or ""
     for field in (
         "next_steps",
@@ -424,6 +427,7 @@ def test_tool_signature_and_registration():
         "launch_avd",
         "verify_credentials",
         "probe_device",
+        "adb_server_port",
     ):
         assert field in doc
 
@@ -698,6 +702,128 @@ def test_requested_device_missing_blocks_even_when_environment_is_ready(temp_tra
 def test_requested_device_attached_and_ready_stays_ready(temp_trace_env):
     result = _run(_healthy_probes(), device_serial="pixel-1")
     assert result["verdict"] == "ready"
+
+
+@pytest.mark.parametrize(
+    "args, match",
+    [
+        ({"adb_server_port": 0, "device_serial": "relay:443"}, "between 1 and 65535"),
+        ({"adb_server_port": 65536, "device_serial": "relay:443"}, "between 1 and 65535"),
+        ({"adb_server_port": True, "device_serial": "relay:443"}, "integer TCP port"),
+        ({"adb_server_port": 5050, "device_serial": " "}, "device_serial is required"),
+        (
+            {"adb_server_port": 5050, "device_serial": "relay:443", "attempt_fix": True},
+            "cannot be used",
+        ),
+        (
+            {"adb_server_port": 5050, "device_serial": "relay:443", "launch_avd": "test"},
+            "cannot be used",
+        ),
+    ],
+)
+def test_explicit_adb_port_requires_a_read_only_device_request(args, match):
+    with pytest.raises(ValueError, match=match):
+        asyncio.run(mobile_diagnose(**args))
+
+
+async def _adb_version_socket(reader, writer):
+    try:
+        if await reader.readexactly(16) == b"000chost:version":
+            writer.write(b"OKAY00040029")
+            await writer.drain()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX fake adb executable")
+async def test_concurrent_adb_instances_do_not_share_device_metadata(tmp_path, monkeypatch):
+    # Both servers report the same relay serial. Only their model differs.
+    adb = tmp_path / "adb"
+    adb.write_text(
+        f"#!{sys.executable}\n"
+        + """
+import os
+import sys
+if sys.argv[-1] == "version":
+    print("Android Debug Bridge version 1.0.41")
+elif sys.argv[-2:] == ["devices", "-l"]:
+    assert os.environ["ADB_SERVER_SOCKET"] == f"tcp:127.0.0.1:{os.environ['ADB_PORT']}"
+    print("List of devices attached")
+    print(f"relay:443 device product:fake model:Device_{os.environ['ADB_PORT']} device:fake")
+"""
+    )
+    adb.chmod(0o755)
+    monkeypatch.setenv("ARTEMIS_ADB_PATH", str(adb))
+    monkeypatch.setenv("ADB_HOST", "default.example")
+    monkeypatch.setenv("ADB_PORT", "5050")
+    monkeypatch.setenv("ADB_SERVER_SOCKET", "tcp:default.example:5050")
+    first = await asyncio.start_server(_adb_version_socket, "127.0.0.1", 0)
+    second = await asyncio.start_server(_adb_version_socket, "127.0.0.1", 0)
+    async with first, second:
+        ports = [server.sockets[0].getsockname()[1] for server in (first, second)]
+        results = await asyncio.gather(
+            *(mobile_diagnose(device_serial="relay:443", adb_server_port=port) for port in ports)
+        )
+    for port, result in zip(ports, results, strict=True):
+        assert result["adb_server"]["port"] == port
+        assert result["device"]["serial"] == "relay:443"
+        assert result["device"]["model"].replace("_", " ") == f"Device {port}"
+        assert result["device"]["accessibility_helper"]["serial"] == "relay:443"
+    assert os.environ["ADB_HOST"] == "default.example"
+    assert os.environ["ADB_PORT"] == "5050"
+    assert os.environ["ADB_SERVER_SOCKET"] == "tcp:default.example:5050"
+
+
+@pytest.mark.asyncio
+async def test_non_adb_port_fails_closed(monkeypatch):
+    async def other_service(reader, writer):
+        await reader.readexactly(16)
+        writer.write(b"HTTP/1.1 200")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(other_service, "127.0.0.1", 0)
+    spawn = AsyncMock(side_effect=AssertionError("a worker must not start for a non-ADB port"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        result = await mobile_diagnose(
+            device_serial="relay:443", adb_server_port=port, probe_device=True
+        )
+    spawn.assert_not_awaited()
+    assert result["verdict"] == "blocked"
+    assert result["device"] is None
+    assert not result["device_probe"]["ok"]
+    assert result["device_probe"]["serial"] == "relay:443"
+    assert result["adb_server"]["port"] == port
+    assert all("kill-server" not in step for step in result["next_steps"])
+
+
+@pytest.mark.asyncio
+async def test_cancelled_request_kills_only_its_worker(monkeypatch):
+    from mcp_server import adb_diagnosis
+
+    started = asyncio.Event()
+
+    async def communicate(_):
+        started.set()
+        await asyncio.Future()
+
+    worker = MagicMock(returncode=None)
+    worker.communicate = communicate
+    worker.wait = AsyncMock(return_value=-9)
+    monkeypatch.setattr(adb_diagnosis, "_adb_answering", AsyncMock(return_value=True))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=worker))
+    task = asyncio.create_task(mobile_diagnose(device_serial="relay:443", adb_server_port=5050))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    worker.kill.assert_called_once_with()
+    worker.wait.assert_awaited_once_with()
 
 
 @pytest.mark.parametrize("state", ["device", "offline", "unauthorized"])

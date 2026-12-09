@@ -165,7 +165,9 @@ def _resolve_requested_serial(device_serial: str | None) -> str | None:
     )
 
 
-def _find_busy_owner(target_serial: str | None) -> tuple[str, Any] | None:
+def _find_busy_owner(
+    target_serial: str | None, lock_scope: str | None = None
+) -> tuple[str, Any] | None:
     """Return ``(device_key, owner)`` when a live ARTEMIS process owns the target device.
 
     With no target serial ``_get_controller`` would pick the first attached device,
@@ -173,6 +175,9 @@ def _find_busy_owner(target_serial: str | None) -> tuple[str, Any] | None:
     treated as busy to stay on the safe side.
     """
     try:
+        if target_serial and lock_scope:
+            owner = DeviceExecutionLock.get_active_owner(target_serial, lock_scope=lock_scope)
+            return (target_serial, owner) if owner is not None else None
         owners = DeviceExecutionLock.get_active_owners()
     except Exception as exc:  # pylint: disable=broad-exception-caught
         logger.debug(f"Device lock inspection failed, skipping busy guard: {exc}")
@@ -260,7 +265,10 @@ def _decoded_length(b64: Any) -> int | None:
 
 
 async def smoke_test_device(
-    device_serial: str | None = None, timeout_seconds: float = 20.0
+    device_serial: str | None = None,
+    timeout_seconds: float = 20.0,
+    *,
+    lock_scope: str | None = None,
 ) -> dict[str, Any]:
     """Observe the device exactly like ``mobile_get_device_state`` and report a verdict.
 
@@ -292,7 +300,7 @@ async def smoke_test_device(
         result["fix"] = fix_for_error(cause if cause is not None else error, result["serial"])
         return result
 
-    busy = _find_busy_owner(requested_serial)
+    busy = _find_busy_owner(requested_serial, lock_scope)
     if busy is not None:
         key, owner = busy
         description = getattr(owner, "description", "") or "unknown task"
