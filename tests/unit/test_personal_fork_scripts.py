@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -51,7 +52,11 @@ def commit(repo, message):
 
 
 @pytest.fixture
-def checkout(tmp_path):
+def checkout(tmp_path, monkeypatch):
+    # Synthetic repositories must not inherit host signing/hooks/maintenance.
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
     remote = tmp_path / "remote.git"
     git(tmp_path, "init", "--bare", str(remote))
     repo = tmp_path / "checkout"
@@ -94,8 +99,17 @@ if "scripts/build_scrcpy_recorder_fix.py" in args:
     receipt = prefix / "build-receipt.json"
     key = hashlib.sha256(Path("patches/scrcpy/5.0.1-recorder-startup.patch").read_bytes()
                          + Path("scripts/build_scrcpy_recorder_fix.py").read_bytes()).hexdigest()
-    if not receipt.exists() or json.loads(receipt.read_text())["key"] != key:
+    binary = prefix / "bin/scrcpy"
+    server = prefix / "share/scrcpy/scrcpy-server"
+    intact = (binary.exists() and binary.read_bytes() == b"client" and os.access(binary, os.X_OK)
+              and server.exists() and server.read_bytes() == b"server")
+    if not receipt.exists() or json.loads(receipt.read_text())["key"] != key or not intact:
         prefix.mkdir(parents=True, exist_ok=True)
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        server.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b"client")
+        binary.chmod(0o755)
+        server.write_bytes(b"server")
         receipt.write_text(json.dumps({"key": key}))
         with Path(os.environ["BUILD_CALL_LOG"]).open("a") as log: log.write(key + "\n")
     env = Path(".env")
@@ -116,13 +130,32 @@ raise SystemExit(int(os.environ.get("TEST_EXIT", 0)))
 
 
 def update(c, *args):
-    return subprocess.run(
+    process = subprocess.Popen(
         ["bash", str(c.repo / "scripts/update_artemis.sh"), *args],
         env=c.env,
-        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=15,
+        start_new_session=True,
     )
+    try:
+        stdout, stderr = process.communicate(timeout=60)
+    except subprocess.TimeoutExpired as error:
+        # Kill only this fixture's process group, including the Python child
+        # behind the visible shell wrapper; never leave orphaned update jobs.
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            stdout, stderr = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            stdout, stderr = process.communicate()
+        error.output, error.stderr = stdout, stderr
+        raise
+    return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
 
 def publish(c, path="work.txt"):
@@ -224,7 +257,7 @@ def test_test_failure_is_not_success(checkout):
     assert "checks passed" not in result.stdout
 
 
-def test_unchanged_success_skips_tests_but_still_fetches_and_reconciles(checkout):
+def test_unchanged_success_only_checks_remote_and_reuses_validation(checkout):
     c = checkout
     assert update(c).returncode == 0
     state = c.repo / ".git/artemis-update-state.json"
@@ -235,7 +268,8 @@ def test_unchanged_success_skips_tests_but_still_fetches_and_reconciles(checkout
     assert json.loads(state.read_text())["validated_at"] == validated_at
     calls = c.log.read_text().splitlines()
     assert sum("-m pytest" in call for call in calls) == 1
-    assert calls.count("sync --dev --locked") == 2
+    assert calls.count("sync --dev --locked") == 1
+    assert sum("build_scrcpy_recorder_fix.py" in call for call in calls) == 1
     assert len(Path(c.env["BUILD_CALL_LOG"]).read_text().splitlines()) == 1
     # A real remote change must still be discovered after a cached success.
     head = publish(c)
@@ -264,7 +298,18 @@ def test_failed_attempt_never_reuses_an_older_success(checkout, failure):
 
 @pytest.mark.parametrize(
     "change",
-    ["environment", "distribution", "process-env", "config", "corrupt-state", "pending-state"],
+    [
+        "environment",
+        "distribution",
+        "process-env",
+        "config",
+        "corrupt-state",
+        "pending-state",
+        "legacy-state",
+        "native-client",
+        "native-server",
+        "native-permissions",
+    ],
 )
 def test_environment_and_invalid_state_require_validation(checkout, change):
     c = checkout
@@ -280,13 +325,72 @@ def test_environment_and_invalid_state_require_validation(checkout, change):
     elif change == "config":
         with (c.repo / ".env").open("a") as f:
             f.write("NEW_SETTING=1\n")
+    elif change in ("native-client", "native-server", "native-permissions"):
+        prefix = c.repo / ".cache/toolchains/scrcpy-recorder-fix"
+        if change == "native-server":
+            (prefix / "share/scrcpy/scrcpy-server").write_bytes(b"damaged server")
+        elif change == "native-client":
+            (prefix / "bin/scrcpy").write_bytes(b"damaged client")
+        else:
+            (prefix / "bin/scrcpy").chmod(0o644)
+    elif change == "legacy-state":
+        state = c.repo / ".git/artemis-update-state.json"
+        old = json.loads(state.read_text())
+        old["schema"] = 1
+        state.write_text(json.dumps(old))
     else:
         (c.repo / ".git/artemis-update-state.json").write_text(
-            "invalid" if change == "corrupt-state" else '{"schema":1,"status":"pending"}'
+            "invalid" if change == "corrupt-state" else '{"schema":2,"status":"pending"}'
         )
     result = update(c)
     assert result.returncode == 0, result.stderr
     assert "Skipping repeated tests" not in result.stdout
+
+
+@pytest.mark.parametrize("context", ["path-order", "activation", "relative-environment"])
+def test_equivalent_launch_context_keeps_success_cache(checkout, context):
+    c = checkout
+    assert update(c).returncode == 0
+    if context == "path-order":
+        c.env["PATH"] += os.pathsep + str(c.repo / "unused-bin")
+    elif context == "activation":
+        c.env["VIRTUAL_ENV"] = str(c.repo / ".venv")
+    else:
+        c.env["UV_PROJECT_ENVIRONMENT"] = ".venv"
+    result = update(c)
+    assert result.returncode == 0, result.stderr
+    assert "Skipping repeated tests" in result.stdout
+    assert c.log.read_text().splitlines().count("sync --dev --locked") == 1
+
+
+def test_force_check_revalidates_successful_unchanged_checkout(checkout):
+    c = checkout
+    assert update(c).returncode == 0
+    result = update(c, "--force-check")
+    assert result.returncode == 0, result.stderr
+    assert "Skipping repeated tests" not in result.stdout
+    calls = c.log.read_text().splitlines()
+    assert calls.count("sync --dev --locked") == 2
+    assert sum("-m pytest" in call for call in calls) == 2
+
+
+def test_project_validation_survives_outer_python_platform_format_change(checkout, monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "update_artemis", ROOT / "scripts/update_artemis.py"
+    )
+    updater = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(updater)
+    monkeypatch.setattr(updater, "ROOT", checkout.repo)
+    monkeypatch.setenv("PATH", checkout.env["PATH"])
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", str(checkout.repo / ".venv"))
+    before = updater.validation_key()
+    # Python 3.13 adds '-Mach-O' to macOS's platform.platform() presentation.
+    # Neither this label nor the outer Python changes the tested project env.
+    monkeypatch.setattr(updater.sys, "version", "another updater interpreter")
+    monkeypatch.setattr(updater.platform, "platform", lambda: "another platform label")
+    assert updater.validation_key() == before
+    monkeypatch.setattr(updater.platform, "machine", lambda: "another architecture")
+    assert updater.validation_key() != before
 
 
 def test_native_patch_update_builds_activates_then_validates(checkout):

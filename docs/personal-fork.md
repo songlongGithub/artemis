@@ -17,21 +17,28 @@ Keep `origin` pointing to the personal fork and `upstream` pointing to the offic
 repository. `scripts/update_artemis.sh` fast-forwards the current branch from its
 configured tracking branch. It refuses a dirty worktree or an unfinished Git
 operation, and never stashes, rebases, or discards local customizations. Commit or
-otherwise preserve local work before invoking it. Every update fetches the
-tracked branch and runs `uv sync --dev --locked`, including retries after a
-failed sync. The dependency check is inexpensive when nothing changed.
+otherwise preserve local work before invoking it. Every invocation fetches the
+tracked branch to discover actual remote changes. This is an incremental check,
+not a fresh clone. When the last validation passed and its inputs still match,
+the updater skips dependency synchronization, native-build checks and pytest.
 
-After reconciliation, tests are skipped only when the previous update passed
-with the same commit, updater/test selection, Python environment, distribution
-metadata, local `.env`, relevant process configuration and scrcpy receipt.
+The successful receipt is bound to the commit, updater/test selection, project
+Python environment, distribution metadata, local `.env`, relevant process
+configuration and both the scrcpy receipt and installed client/server bytes and
+permissions. An equivalent PATH or virtualenv activation, or the system Python
+that launches the updater, does not invalidate the project environment's pass.
 Receipts live in the worktree's Git metadata (`artemis-update-state.json`),
 outside tracked files. Only a digest is saved, never credentials. Missing,
 malformed, interrupted or failed receipts require validation; a failed attempt
 invalidates even an older matching success. Updates to one checkout are locked
 against concurrent updater runs. Dependency, native-build and test failures
-remain failures. No script automatically pushes code or opens a pull request.
+remain failures. Changed inputs, old-format receipts and prior failures rerun
+`uv sync --dev --locked`, native reconciliation and validation. Use
+`./scripts/update_artemis.sh --force-check` for an explicit full check even when
+unchanged. No script automatically pushes code or opens a pull request.
 
-The updater also runs `build_scrcpy_recorder_fix.py --ensure --activate`.
+When reconciliation is required, the updater runs
+`build_scrcpy_recorder_fix.py --ensure --activate`.
 Matching native inputs and intact installed client/server files reuse the
 existing verified build. Changed patches or build recipe, legacy/missing
 receipts, damaged binaries and host changes trigger a fresh build and all native
