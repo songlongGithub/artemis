@@ -16,6 +16,7 @@
 
 import os
 import subprocess
+import asyncio
 
 import pytest
 
@@ -68,6 +69,32 @@ def test_adb_session_builds_explicit_endpoint_command_and_environment():
     assert environment["EXISTING"] == "value"
     assert environment["ADB_SERVER_SOCKET"] == "tcp:server.example:5040"
     assert environment[ADB_ENDPOINT_ID_ENV] == endpoint.identity
+
+
+@pytest.mark.asyncio
+async def test_attached_device_check_reads_only_the_selected_live_server():
+    async def list_devices(reader, writer):
+        try:
+            assert await reader.readexactly(18) == b"000ehost:devices-l"
+            devices = b"relay:443 device transport_id:1\noffline:443 offline\n"
+            writer.write(b"OKAY" + f"{len(devices):04x}".encode() + devices)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(list_devices, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    session = AdbSession(AdbServerEndpoint("127.0.0.1", port))
+    async with server:
+        await asyncio.to_thread(session.require_attached_device, "relay:443")
+        for serial in ("offline:443", "missing"):
+            with pytest.raises(RuntimeError, match="not attached and authorized"):
+                await asyncio.to_thread(session.require_attached_device, serial)
+    with pytest.raises(
+        RuntimeError, match=f"Could not list devices on ADB server 127.0.0.1:{port}"
+    ):
+        await asyncio.to_thread(session.require_attached_device, "relay:443")
 
 
 @pytest.mark.asyncio

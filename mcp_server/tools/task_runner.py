@@ -20,8 +20,10 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, get_args
+from typing import Annotated, Any, get_args
 import uuid
+
+from pydantic import Field
 
 from mcp_server.base import mcp
 from mcp_server.notifiers import notify
@@ -35,6 +37,7 @@ from artemis.runtime import (
     submit_task_to_daemon,
     trace_store,
 )
+from artemis.runtime.adb_endpoint import AdbEndpoint, AdbSession, current_adb_endpoint
 
 # Seconds the spawned runner gets to finish its imports and open its log files
 # before the spawn is declared dead. Normal startup creates stdout.log within a
@@ -212,6 +215,7 @@ def mobile_run_task(
     device_serial: str | None = None,
     verification_level: str | None = None,
     explorer_mode: str | None = None,
+    adb_server_port: Annotated[int, Field(strict=True, ge=1, le=65535)] | None = None,
 ) -> dict[str, Any]:
     """Starts an autonomous mobile UI automation subagent on a connected Android device.
 
@@ -273,6 +277,10 @@ def mobile_run_task(
           the remote lease about every 20 seconds while queued or running.
           Artemis does not renew or release that external lease; after task
           completion the caller can continue with device_use on the same lease.
+        adb_server_port: Optional TCP port of an already-running ADB server
+          on 127.0.0.1. Requires device_serial as listed by that ADB instance.
+          Runs the task in a separate worker pinned to that instance. Omit
+          this argument to use the normal Artemis scheduler and ADB server.
         verification_level: Optional, Pro only. Coarse Checker preset: `"off"`
           (no audit; the Operator self-reports), `"final"` (one exit review
           against the goal, the default), `"checkpoints"` (every plan
@@ -291,6 +299,16 @@ def mobile_run_task(
     # 0b. Validate the Pro tuning knobs before any trace exists so a typo is a
     # plain tool error rather than a failed trace on disk.
     verification_level, explorer_mode = _normalize_pro_tuning(verification_level, explorer_mode)
+    endpoint = None
+    if adb_server_port is not None:
+        if type(adb_server_port) is not int:
+            raise ValueError("adb_server_port must be an integer TCP port.")
+        endpoint = AdbEndpoint.create("127.0.0.1", adb_server_port)
+        device_serial = device_serial.strip() if device_serial else None
+        if not device_serial:
+            raise ValueError("device_serial is required with adb_server_port.")
+        if os.environ.get("ARTEMIS_CLOUD_MODE") == "1":
+            raise ValueError("adb_server_port cannot be used in cloud mode.")
 
     # 1. Generate a unique trace_id
     trace_id = str(uuid.uuid4())
@@ -308,14 +326,27 @@ def mobile_run_task(
     # authorized. Rejecting here prevents the task from silently running on a
     # different device than the caller asked for. Runs after init_trace so the
     # rejection carries a trace_id like every other response of this tool.
-    if device_serial:
+    if endpoint is not None:
+        trace_store.update_trace_fields(trace_id, adb_server=endpoint.to_dict())
+        try:
+            AdbSession(endpoint).require_attached_device(device_serial)
+        except RuntimeError as exc:
+            trace_store.update_trace_status(trace_id, "failed", error=str(exc))
+            return {
+                "trace_id": trace_id,
+                "status": "failed",
+                "device_serial": device_serial,
+                "adb_server": endpoint.to_dict(),
+                "error": str(exc),
+            }
+    elif device_serial:
         rejection = _validate_device_serial(device_serial)
         if rejection:
             trace_store.update_trace_status(trace_id, "failed", error=rejection["error"])
             return {"trace_id": trace_id, **rejection}
 
     # 3. Dispatch via unified Artemis Daemon scheduler if available (unless standalone forced)
-    if os.environ.get("ARTEMIS_STANDALONE") != "1":
+    if endpoint is None and os.environ.get("ARTEMIS_STANDALONE") != "1":
         try:
             is_running, base_url = ensure_daemon_running(timeout=15.0, wait_ready=True)
             if is_running:
@@ -449,10 +480,22 @@ def mobile_run_task(
     }
     if device_serial:
         reserve_kwargs["device_id"] = device_serial
-    queue_ticket = DeviceExecutionLock.reserve(**reserve_kwargs)
+    if endpoint is not None:
+        # The normal daemon may describe the same default loopback ADB server
+        # as localhost. Preserve its existing scope when explicitly selected.
+        normal_endpoint = current_adb_endpoint()
+        matching_normal_port = normal_endpoint.port == endpoint.port and normal_endpoint.host in (
+            "localhost",
+            "127.0.0.1",
+        )
+        reserve_kwargs["lock_scope"] = (
+            normal_endpoint.identity if matching_normal_port else endpoint.identity
+        )
 
     # 5. Spawn the background task runner as an independent subprocess
+    queue_ticket = None
     try:
+        queue_ticket = DeviceExecutionLock.reserve(**reserve_kwargs)
         cmd = [
             python_exe,
             "-m",
@@ -474,6 +517,8 @@ def mobile_run_task(
             cmd.extend(["--expected-output-desc", expected_output_desc])
         if device_serial:
             cmd.extend(["--device-serial", device_serial])
+        if endpoint is not None:
+            cmd.extend(["--adb-server-port", str(endpoint.port)])
         if verification_level:
             cmd.extend(["--verification-level", verification_level])
         if explorer_mode:
@@ -482,6 +527,12 @@ def mobile_run_task(
         env = os.environ.copy()
         env["ARTEMIS_SESSION_ID"] = trace_id
         env["ARTEMIS_TASK_INGRESS"] = "mcp"
+        if endpoint is not None:
+            endpoint.apply_to_environment(env)
+            env[DeviceExecutionLock.LOCK_SCOPE_ENV] = reserve_kwargs["lock_scope"]
+            # adbutils also reads the standard ADB address and port variables.
+            env["ANDROID_ADB_SERVER_ADDRESS"] = endpoint.host
+            env["ANDROID_ADB_SERVER_PORT"] = str(endpoint.port)
         if device_serial:
             env["ADB_DEVICE_SERIAL"] = device_serial
             env["ARTEMIS_DEVICE_ID"] = device_serial
@@ -501,28 +552,16 @@ def mobile_run_task(
             cwd=project_root,
             **proc_kwargs,
         )
-        transfer_kwargs: dict[str, Any] = {
-            "description": f"MCP task: {task_desc[:120]}",
-            "session_id": trace_id,
-            "ingress": "mcp",
-        }
-        if device_serial:
-            transfer_kwargs["device_id"] = device_serial
-
         if not DeviceExecutionLock.transfer_reservation(
             queue_ticket,
             proc.pid,
-            **transfer_kwargs,
+            **reserve_kwargs,
         ):
             _kill_process_tree(proc.pid)
             raise RuntimeError("Queue reservation handoff failed; the worker was stopped.")
 
         # 5. Record the PID of the spawned subprocess
-        status_data = trace_store.read_status(trace_id)
-        if status_data:
-            status_data["pid"] = proc.pid
-            status_data["queue_ticket"] = queue_ticket
-            trace_store.write_status(trace_id, status_data)
+        trace_store.update_trace_fields(trace_id, pid=proc.pid, queue_ticket=queue_ticket)
 
         # 6. Arm a watchdog: a runner that never opens its log files is hung in
         # interpreter startup and must be killed instead of squatting on the
@@ -543,11 +582,14 @@ def mobile_run_task(
         }
         if canonical_model != "Flash":
             response_dict["notes_dir"] = os.path.join(trace_dir, "notes")
+        if endpoint is not None:
+            response_dict["adb_server"] = endpoint.to_dict()
 
         return response_dict
 
     except Exception as e:
-        DeviceExecutionLock.cancel_reservation(queue_ticket)
+        if queue_ticket:
+            DeviceExecutionLock.cancel_reservation(queue_ticket)
         trace_store.update_trace_status(
             trace_id, "failed", error=f"Failed to spawn background runner: {e}"
         )

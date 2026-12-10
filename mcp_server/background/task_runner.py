@@ -42,6 +42,7 @@ except Exception:
     load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
 
 from artemis.runtime import trace_store
+from artemis.runtime.adb_endpoint import AdbEndpoint, AdbSession
 from mcp_server.notifiers import notify
 from mcp_server.utils import device_utils
 
@@ -121,6 +122,7 @@ async def run_task(
     device_serial: str | None = None,
     verification_level: str | None = None,
     explorer_pro_mode: str | None = None,
+    adb_server_port: int | None = None,
 ):
     """Executes the mobile automation agent task and logs all actions/results.
 
@@ -168,7 +170,18 @@ async def run_task(
         from artemis.sdk.builders import Builders
         from artemis.sdk.types import AgentProfile
 
-        connected_devices = device_utils.get_connected_devices(adb_path)
+        endpoint = None
+        if adb_server_port is not None:
+            if not device_serial or os.environ.get("ARTEMIS_CLOUD_MODE") == "1":
+                raise ValueError("An explicit ADB server requires a local Android device serial.")
+            endpoint = AdbEndpoint.create("127.0.0.1", adb_server_port)
+            # Validate again in the worker: the lease may have gone away
+            # between submission and the process starting.
+            AdbSession(endpoint).require_attached_device(device_serial)
+            print(f"Using ADB server {endpoint.host}:{endpoint.port}")
+            connected_devices = [device_serial]
+        else:
+            connected_devices = device_utils.get_connected_devices(adb_path)
 
         if device_serial:
             target_serial = device_serial
@@ -218,7 +231,9 @@ async def run_task(
             config_builder.with_verification_level(verification_level)
         if explorer_pro_mode:
             config_builder.with_explorer(pro_mode=explorer_pro_mode)
-        if settings.ADB_HOST:
+        if endpoint is not None:
+            config_builder.with_adb_server(host=endpoint.host, port=endpoint.port)
+        elif settings.ADB_HOST:
             config_builder.with_adb_server(host=settings.ADB_HOST, port=settings.ADB_PORT)
 
         if target_serial:
@@ -239,6 +254,10 @@ async def run_task(
         actual_serial = (
             getattr(getattr(agent, "_device_context", None), "device_id", None) or target_serial
         )
+        if endpoint is not None and actual_serial != device_serial:
+            raise RuntimeError(
+                f"ADB worker resolved '{actual_serial}' instead of '{device_serial}'."
+            )
         if actual_serial:
             target_serial = actual_serial
             trace_store.update_trace_device_serial(trace_id, actual_serial)
@@ -426,6 +445,7 @@ if __name__ == "__main__":
     parser.add_argument("--app-path", help="Path to local APK to install before running task")
     parser.add_argument("--expected-output-desc", help="Expected output description")
     parser.add_argument("--device-serial", help="Target specific device serial")
+    parser.add_argument("--adb-server-port", type=int, help="Port of the selected local ADB server")
     parser.add_argument(
         "--verification-level",
         help="Pro-profile Checker preset: 'off', 'final', 'checkpoints' or 'strict'",
@@ -449,5 +469,6 @@ if __name__ == "__main__":
             device_serial=args.device_serial,
             verification_level=args.verification_level,
             explorer_pro_mode=args.explorer_pro_mode,
+            adb_server_port=args.adb_server_port,
         )
     )

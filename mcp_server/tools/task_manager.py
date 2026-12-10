@@ -334,6 +334,8 @@ def mobile_manage_task(
             "stdout_log": os.path.join(trace_dir, "stdout.log"),
             "stderr_log": os.path.join(trace_dir, "stderr.log"),
         }
+        if "adb_server" in status_data:
+            response["adb_server"] = status_data["adb_server"]
         # Which UI-hierarchy source served the run ("helper" or "uiautomator"),
         # plus any mid-run switch; written by the agent once the device connects.
         if status_data.get("hierarchy_backend"):

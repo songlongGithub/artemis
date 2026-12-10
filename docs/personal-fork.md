@@ -210,11 +210,20 @@ Replace 49152 with the port of the running isolated ADB server on
 selects one transport on it. For ADB Remote, verify the transport's device ID
 and keep the caller's lease alive as described above.
 
-The override covers the diagnosis only. Each routed request uses its own
+The diagnosis override covers only that call. Each routed request uses its own
 process and reports the selected server in `adb_server`. A missing server or
 transport fails without switching to the default ADB server. Use the dedicated
 device-management workflow for repairs and emulator launches. The routed
 diagnosis rejects `attempt_fix` and `launch_avd`.
+
+The same option is available for execution. Pass
+`mobile_run_task(task_desc="...", device_serial="<connected-transport>", adb_server_port=49152)`
+to launch a separate task worker on that loopback ADB server. The worker uses
+the existing device queue, scoped to the ADB instance, and exposes its selected
+server in the task reply and `mobile_manage_task(action="status", ...)`.
+Omitting the port uses the normal scheduler. The selected instance must
+already be running, and the caller must retain and renew its ADB Remote lease
+until the task finishes.
 
 ## OpenAI API-key route for GPT-6.1 Terra
 

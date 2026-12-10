@@ -55,6 +55,7 @@ def test_tool_signatures():
     assert "device_serial" in sig_run.parameters
     assert "verification_level" in sig_run.parameters
     assert "explorer_mode" in sig_run.parameters
+    assert sig_run.parameters["adb_server_port"].default is None
     assert sig_run.parameters["verification_level"].default is None
     assert sig_run.parameters["explorer_mode"].default is None
     # The tool description is the only schema an MCP caller sees.
@@ -719,3 +720,72 @@ def test_adb_remote_transport_is_passed_to_worker_unchanged(temp_trace_env):
     assert cmd[cmd.index("--device-serial") + 1] == serial
     assert spawn.call_args.kwargs["env"]["ADB_DEVICE_SERIAL"] == serial
     assert spawn.call_args.kwargs["env"]["ARTEMIS_DEVICE_ID"] == serial
+
+
+def test_explicit_adb_task_binds_port_serial_and_queue_scope(temp_trace_env, monkeypatch):
+    serial, port = "relay:443", 54423
+    monkeypatch.delenv("ARTEMIS_STANDALONE")
+    monkeypatch.setenv("ADB_SERVER_SOCKET", "tcp:127.0.0.1:5037")
+    with (
+        patch("mcp_server.tools.task_runner.AdbSession.require_attached_device") as preflight,
+        patch("mcp_server.tools.task_runner._validate_device_serial") as default_validator,
+        patch("mcp_server.tools.task_runner.ensure_daemon_running") as daemon,
+        patch(
+            "mcp_server.tools.task_runner.DeviceExecutionLock.reserve", return_value="routed-ticket"
+        ) as reserve,
+        patch(
+            "mcp_server.tools.task_runner.DeviceExecutionLock.transfer_reservation",
+            return_value=True,
+        ) as transfer,
+        patch("subprocess.Popen", return_value=MagicMock(pid=12345)) as spawn,
+        patch("mcp_server.tools.task_runner._start_spawn_watchdog"),
+    ):
+        result = mobile_run_task("Read Settings", device_serial=serial, adb_server_port=port)
+    assert result["status"] == "pending"
+    assert result["device_serial"] == serial
+    assert result["adb_server"]["port"] == port
+    preflight.assert_called_once_with(serial)
+    default_validator.assert_not_called()
+    daemon.assert_not_called()
+    scope = f"tcp:127.0.0.1:{port}"
+    assert (
+        reserve.call_args.kwargs["lock_scope"] == transfer.call_args.kwargs["lock_scope"] == scope
+    )
+    assert transfer.call_args.args == ("routed-ticket", 12345)
+    cmd = spawn.call_args.args[0]
+    assert cmd[cmd.index("--adb-server-port") + 1] == str(port)
+    assert cmd[cmd.index("--device-serial") + 1] == serial
+    env = spawn.call_args.kwargs["env"]
+    assert env["ADB_SERVER_SOCKET"] == env["ARTEMIS_ADB_ENDPOINT_ID"] == scope
+    assert env["ADB_PORT"] == env["ANDROID_ADB_SERVER_PORT"] == str(port)
+    assert os.environ["ADB_SERVER_SOCKET"] == "tcp:127.0.0.1:5037"
+    assert mobile_manage_task("status", result["trace_id"])["adb_server"]["port"] == port
+
+
+@pytest.mark.parametrize(
+    "port, serial",
+    [(0, "relay:443"), (65536, "relay:443"), (True, "relay:443"), (54423, "  ")],
+)
+def test_invalid_adb_port_or_missing_serial_creates_no_task(temp_trace_env, port, serial):
+    with pytest.raises(ValueError):
+        mobile_run_task("Read Settings", device_serial=serial, adb_server_port=port)
+    assert not os.listdir(temp_trace_env)
+
+
+def test_unavailable_explicit_server_never_uses_default_adb(temp_trace_env, monkeypatch):
+    monkeypatch.delenv("ARTEMIS_STANDALONE")
+    with (
+        patch(
+            "mcp_server.tools.task_runner.AdbSession.require_attached_device",
+            side_effect=RuntimeError("Device is not attached to the selected server."),
+        ),
+        patch("mcp_server.tools.task_runner._validate_device_serial") as default_validator,
+        patch("mcp_server.tools.task_runner.ensure_daemon_running") as daemon,
+        patch("mcp_server.tools.task_runner.DeviceExecutionLock.reserve") as reserve,
+        patch("subprocess.Popen") as spawn,
+    ):
+        result = mobile_run_task("Read Settings", device_serial="relay:443", adb_server_port=54423)
+    assert result["status"] == "failed"
+    assert trace_store.read_status(result["trace_id"])["status"] == "failed"
+    for fallback in (default_validator, daemon, reserve, spawn):
+        fallback.assert_not_called()

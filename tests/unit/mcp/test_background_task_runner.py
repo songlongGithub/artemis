@@ -102,3 +102,37 @@ async def test_run_task_applies_pro_tuning_to_agent_config(
         fake_builder.with_explorer.assert_called_once_with(pro_mode=expect_mode)
     fake_agent.run_task.assert_awaited_once()
     assert trace_store.read_status(trace_id)["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_lost_routed_device_before_agent_init(tmp_path, monkeypatch):
+    from artemis.runtime import trace_store
+    from mcp_server.background import task_runner as bg
+
+    monkeypatch.setattr(trace_store, "TRACES_DIR", str(tmp_path))
+    trace_store.init_trace(
+        "trace-detached", "Read Settings", "Flash", "", device_serial="relay:443"
+    )
+    preflight = MagicMock(side_effect=RuntimeError("The selected ADB transport is gone."))
+    monkeypatch.setattr(bg.AdbSession, "require_attached_device", preflight)
+    fallback = MagicMock(side_effect=AssertionError("Never inspect default ADB"))
+    monkeypatch.setattr(bg.device_utils, "get_connected_devices", fallback)
+    initialize = AsyncMock()
+    monkeypatch.setattr(bg, "_initialize_agent", initialize)
+    monkeypatch.setattr(bg, "notify", MagicMock())
+
+    await bg.run_task(
+        "trace-detached",
+        "Read Settings",
+        "Flash",
+        "",
+        device_serial="relay:443",
+        adb_server_port=54423,
+    )
+
+    preflight.assert_called_once_with("relay:443")
+    fallback.assert_not_called()
+    initialize.assert_not_awaited()
+    status = trace_store.read_status("trace-detached")
+    assert status["status"] == "failed"
+    assert "selected ADB transport is gone" in status["error"]

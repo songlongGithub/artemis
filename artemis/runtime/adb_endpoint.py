@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import os
 import re
+import socket
 import subprocess
 from typing import Any, Mapping, MutableMapping, Sequence
 
@@ -159,6 +160,31 @@ class AdbSession:
     def run(self, arguments: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess:
         kwargs.setdefault("env", self.environment())
         return subprocess.run(self.command(arguments), **kwargs)
+
+    def require_attached_device(self, serial: str, *, timeout: float = 3.0) -> None:
+        """Check authorization on an existing server without starting adb."""
+        address = (self.endpoint.host, self.endpoint.port)
+        try:
+            with socket.create_connection(address, timeout=timeout) as connection:
+                with connection.makefile("rb") as reply:
+                    connection.sendall(b"000ehost:devices-l")
+                    if reply.read(4) != b"OKAY":
+                        raise ValueError("ADB device enumeration failed")
+                    size = int(reply.read(4), 16)
+                    data = reply.read(size)
+                    if len(data) != size:
+                        raise ValueError("Incomplete ADB device list")
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(
+                f"Could not list devices on ADB server {address[0]}:{address[1]}."
+            ) from exc
+        for line in data.decode(errors="replace").splitlines():
+            if line.split()[:2] == [serial, "device"]:
+                return
+        raise RuntimeError(
+            f"Device '{serial}' is not attached and authorized on ADB server "
+            f"{address[0]}:{address[1]}."
+        )
 
 
 def current_adb_endpoint() -> AdbEndpoint:
