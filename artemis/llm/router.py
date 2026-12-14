@@ -301,11 +301,13 @@ class ModelFactory:
             }
             if endpoint.reasoning_effort:
                 kwargs["reasoning_effort"] = endpoint.reasoning_effort
-            if endpoint.model_name.rsplit("/", 1)[-1] == "gpt-6.1-terra":
+            if endpoint.model_name.rsplit("/", 1)[-1].removesuffix("--fast") == "gpt-6.1-terra":
                 # Terra requires Responses for tools, including when routed via
                 # an OpenAI-compatible proxy with a provider-prefixed model ID.
                 kwargs["use_responses_api"] = True
                 kwargs["store"] = False
+                # The gateway owns retries and hands off to the other route.
+                kwargs["max_retries"] = 0
                 if endpoint.reasoning_effort != "none":
                     kwargs.pop("temperature", None)
             return ChatOpenAI(**{k: v for k, v in kwargs.items() if v is not None})

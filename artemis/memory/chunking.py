@@ -45,7 +45,11 @@ from uuid import uuid4
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
-from artemis.config.llm import get_operator_model_provider, get_summarizer_reasoning_effort
+from artemis.config.llm import (
+    get_operator_model_provider,
+    get_summarizer_reasoning_effort,
+    is_chatgpt_route,
+)
 from artemis.llm.router import ModelEndpoint, ModelFactory, ModelProvider
 from artemis.memory.step_memory import JobKey, StepLens, StepMemoryService
 from artemis.memory.transcript import format_session_offset
@@ -352,7 +356,12 @@ class StepCapsuleLens(StepLens):
 
     def _get_fallback_llm(self):
         if self._fallback_llm is None and self._fallback_model_name:
-            self._fallback_llm = self._build_llm(self._fallback_model_name)
+            effort = (
+                self._reasoning_effort
+                if is_chatgpt_route(self._model_name, self._fallback_model_name)
+                else None
+            )
+            self._fallback_llm = self._build_llm(self._fallback_model_name, effort)
         return self._fallback_llm
 
     @property
@@ -545,10 +554,14 @@ class StepCapsuleLens(StepLens):
     async def render(self, key: JobKey, payload: dict[str, Any]) -> str | None:
         messages = self.build_messages(payload)
         if self.has_fallback:
-            from artemis.services.llm import with_fallback
+            from artemis.services.llm import attempt_primary, with_fallback
 
             response = await with_fallback(
-                lambda: self._invoke(self._get_llm(), messages, self._model_name),
+                lambda: attempt_primary(
+                    self._ctx,
+                    self._model_name,
+                    lambda: self._invoke(self._get_llm(), messages, self._model_name),
+                ),
                 lambda: self._invoke(
                     self._get_fallback_llm(),
                     messages,

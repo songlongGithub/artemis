@@ -8,8 +8,12 @@
   // ------------------------------------------------------------------------------
   "default": {
     "provider": "openai",
-    "model": "openai-apikey/gpt-6.1-terra",
+    "model": "openai-apikey/gpt-6.1-terra--fast",
     "reasoning_effort": "max",
+    "fallback": {
+      "provider": "openai",
+      "model": "openai/gpt-6.1-terra--fast"
+    },
     "timeout": 120
   },
 
@@ -122,7 +126,7 @@
       // replacing images only after strictly objective, high-density summaries are ready.
       "step_summarizer": {
         "enabled": true, // Whether background step summarization is active
-        "model": "openai-apikey/gpt-6.1-terra", // Visual summaries use the same API-key route
+        "model": "openai-apikey/gpt-6.1-terra--fast",
         "reasoning_effort": "medium", // Flash summaries only; Pro inherits the global max
         "prune_history_xml": true // Prune outdated heavy XML trees from historical steps
       }
@@ -224,7 +228,7 @@
         // call each); milestone closes are exempt, the hard line waives it.
         "min_steps": 3,
         "target_source_tokens": 2000,
-        "model": "openai-apikey/gpt-6.1-terra",
+        "model": "openai-apikey/gpt-6.1-terra--fast",
         "max_chunks": 8
         // "max_eras": 8 // independent era cap; omitted = follows max_chunks
       },

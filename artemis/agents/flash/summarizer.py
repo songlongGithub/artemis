@@ -34,11 +34,21 @@ from uuid import UUID
 from jinja2 import Template
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
-from artemis.config.llm import get_operator_model_provider, get_summarizer_reasoning_effort
+from artemis.config.llm import (
+    get_operator_model_provider,
+    get_summarizer_reasoning_effort,
+    is_chatgpt_route,
+)
 from artemis.context import ArtemisContext
 from artemis.llm.router import ModelEndpoint, ModelFactory, ModelProvider
 from artemis.memory.step_memory import JobKey, StepMemoryService
-from artemis.services.llm import RobustChatModelWrapper, get_google_llm, get_llm
+from artemis.services.llm import (
+    RobustChatModelWrapper,
+    attempt_primary,
+    get_google_llm,
+    get_llm,
+    with_fallback,
+)
 from artemis.services.token_meter import record_llm_usage
 from artemis.utils.task_tree import format_actions_clean
 from artemis.utils.visualization import draw_action_overlay_on_image
@@ -169,6 +179,7 @@ class VisualStepSummarizer(StepMemoryService):
         # Initialize lightweight VLM: prioritize explicit model_name
         target_model = model_name or "gemini-2.5-flash-lite"
         self._model_name = target_model
+        self._backup_endpoint = None
         if model_name:
             provider = ModelProvider.from_string(get_operator_model_provider(ctx))
             if provider == ModelProvider.GOOGLE:
@@ -178,15 +189,23 @@ class VisualStepSummarizer(StepMemoryService):
                     effective_effort = get_summarizer_reasoning_effort(
                         ctx, target_model, provider.value
                     )
-                self._llm = ModelFactory.get_model(
-                    ModelEndpoint(
-                        provider=provider,
-                        model_name=target_model,
-                        temperature=0.0,
-                        timeout_seconds=120.0,
-                        reasoning_effort=effective_effort,
-                    )
+                endpoint = ModelEndpoint(
+                    provider=provider,
+                    model_name=target_model,
+                    temperature=0.0,
+                    timeout_seconds=120.0,
+                    reasoning_effort=effective_effort,
                 )
+                self._llm = ModelFactory.get_model(endpoint)
+                role = getattr(getattr(ctx, "llm_config", None), "summarizer", None)
+                backup = getattr(role, "fallback", None)
+                if (
+                    provider == ModelProvider.OPENAI
+                    and getattr(role, "model", None) == target_model
+                    and getattr(backup, "provider", None) == provider.value
+                    and is_chatgpt_route(target_model, backup.model)
+                ):
+                    self._backup_endpoint = endpoint.model_copy(update={"model_name": backup.model})
         else:
             kwargs = {"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}
             self._llm = get_llm(ctx, name="summarizer", **kwargs)
@@ -361,7 +380,24 @@ class VisualStepSummarizer(StepMemoryService):
             if value is not None and not isinstance(value, bool)
         )
 
-    def _meter_lens_call(self, response: Any) -> None:
+    async def _request_summary(self, messages):
+        async def primary():
+            return await self._llm.ainvoke(messages), self._model_name
+
+        if self._backup_endpoint is None:
+            return await primary()
+
+        async def backup():
+            model = ModelFactory.get_model(self._backup_endpoint)
+            return await model.ainvoke(messages), self._backup_endpoint.model_name
+
+        return await with_fallback(
+            lambda: attempt_primary(self.ctx, self._model_name, primary),
+            backup,
+            none_should_fallback=False,
+        )
+
+    def _meter_lens_call(self, response: Any, model_name: str | None = None) -> None:
         """Meter one raw-model lens call as an ``llm_usage`` trace, best-effort.
 
         Gateway-wrapped models already meter at the wrapper exit; only the raw
@@ -376,7 +412,7 @@ class VisualStepSummarizer(StepMemoryService):
         record_llm_usage(
             engine,
             response,
-            source=f"lens:visual_transition:{self._model_name}",
+            source=f"lens:visual_transition:{model_name or self._model_name}",
             update_last_prompt=False,
         )
 
@@ -482,8 +518,10 @@ class VisualStepSummarizer(StepMemoryService):
                 HumanMessage(content=content_blocks),
             ]
 
-            response = await asyncio.wait_for(self._llm.ainvoke(messages), timeout=25.0)
-            self._meter_lens_call(response)
+            response, used_model = await asyncio.wait_for(
+                self._request_summary(messages), timeout=25.0
+            )
+            self._meter_lens_call(response, used_model)
             summary_raw = response.content if isinstance(response.content, str) else ""
             if isinstance(response.content, list):
                 summary_raw = "".join(
@@ -522,7 +560,7 @@ class VisualStepSummarizer(StepMemoryService):
                             summary_text,
                             status="ready",
                             source="visual_transition",
-                            model=self._model_name,
+                            model=used_model,
                         )
                     except Exception as de_err:
                         logger.debug(f"DataEngine step summary update skipped: {de_err}")

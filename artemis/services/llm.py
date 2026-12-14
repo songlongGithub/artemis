@@ -39,6 +39,7 @@ from artemis.config import (
     get_default_llm_config,
     settings,
 )
+from artemis.config.llm import is_chatgpt_route
 from artemis.context import ArtemisContext
 from artemis.data_engine.trace import CURRENT_TRACE_ID, DataEngineCallbackHandler
 from artemis.llm.google import is_google_chat_model, is_google_provider
@@ -538,6 +539,31 @@ def _inject_parent_trace_id(trace_id, *args, **kwargs):
     return args, kwargs
 
 
+class _RoutePreviouslyRejected(LLMPermanentError):
+    """Signal reuse of a task's fallback without reporting another failed request."""
+
+
+async def attempt_primary(ctx, model: str, call: Callable[[], Awaitable[T]]) -> T:
+    """Remember permanent rejection of an API-key route for this task only."""
+    rejected = getattr(ctx, "_unavailable_llm_routes", None)
+    if not (
+        isinstance(rejected, dict)
+        and isinstance(model, str)
+        and model.startswith("openai-apikey/")
+        and _FALLBACK_AVAILABLE.get()
+    ):
+        return await call()
+    if model in rejected:
+        raise _RoutePreviouslyRejected(model, failure=rejected[model])
+    try:
+        return await call()
+    except Exception as error:
+        failure = error.failure if isinstance(error, LLMCallError) else classify_failure(error)
+        if failure.category in (FailureCategory.AUTHENTICATION, FailureCategory.QUOTA_EXHAUSTED):
+            rejected[model] = failure
+        raise
+
+
 class RobustChatModelWrapper:
     """Universal LangChain Runnable wrapper ensuring robust execution and telemetry."""
 
@@ -546,10 +572,23 @@ class RobustChatModelWrapper:
         base_model: BaseChatModel,
         ctx: ArtemisContext = None,
         endpoint: ModelEndpoint | None = None,
+        backup_factory: Callable[[], "RobustChatModelWrapper"] | None = None,
     ):
         self.base_model = base_model
         self.ctx = ctx
         self.endpoint = endpoint
+        self._backup_factory = backup_factory
+
+    def _derive(self, transform):
+        # Replay bindings lazily on the identical ChatGPT model, including
+        # structured output schemas and callbacks used by the checker.
+        backup = self._backup_factory
+        return RobustChatModelWrapper(
+            transform(self.base_model),
+            self.ctx,
+            endpoint=self.endpoint,
+            backup_factory=(lambda: backup()._derive(transform)) if backup else None,
+        )
 
     def __getattr__(self, item: str):
         return getattr(self.base_model, item)
@@ -600,34 +639,21 @@ class RobustChatModelWrapper:
                 t for t in processed_tools if not (isinstance(t, dict) and "google_search" in t)
             ]
 
-        bound = self.base_model.bind_tools(processed_tools, *other_args, **kwargs)
-        return RobustChatModelWrapper(bound, self.ctx, endpoint=self.endpoint)
+        return self._derive(lambda model: model.bind_tools(processed_tools, *other_args, **kwargs))
 
     def with_config(self, *args, **kwargs):
-        return RobustChatModelWrapper(
-            self.base_model.with_config(*args, **kwargs),
-            self.ctx,
-            endpoint=self.endpoint,
-        )
+        return self._derive(lambda model: model.with_config(*args, **kwargs))
 
     def with_structured_output(self, *args, **kwargs):
         if hasattr(self.base_model, "with_structured_output"):
-            return RobustChatModelWrapper(
-                self.base_model.with_structured_output(*args, **kwargs),
-                self.ctx,
-                endpoint=self.endpoint,
-            )
+            return self._derive(lambda model: model.with_structured_output(*args, **kwargs))
         raise AttributeError(f"{type(self.base_model)} does not support with_structured_output")
 
     def __or__(self, other):
-        return RobustChatModelWrapper(
-            self.base_model.__or__(other), self.ctx, endpoint=self.endpoint
-        )
+        return self._derive(lambda model: model.__or__(other))
 
     def __ror__(self, other):
-        return RobustChatModelWrapper(
-            self.base_model.__ror__(other), self.ctx, endpoint=self.endpoint
-        )
+        return self._derive(lambda model: model.__ror__(other))
 
     def _provider_value(self) -> str | None:
         provider = getattr(self.endpoint, "provider", None)
@@ -656,14 +682,7 @@ class RobustChatModelWrapper:
         record_llm_usage(engine, response, source=self._endpoint_key())
 
     async def ainvoke(self, *args, **kwargs):
-        args, kwargs, _ = self._traced_call(args, kwargs)
-        response = await _run_with_recovery(
-            functools.partial(self.base_model.ainvoke, *args, **kwargs),
-            provider=self._provider_value(),
-            endpoint_key=self._endpoint_key(),
-        )
-        self._meter_usage(response)
-        return response
+        return await self._invoke(False, args, kwargs)
 
     async def complete(self, *args, **kwargs):
         """Single completion entry point: returns the full final message.
@@ -675,15 +694,33 @@ class RobustChatModelWrapper:
         signals the UI to drop it, and retries the whole call per policy;
         partial or duplicated chunks can never reach message history.
         """
-        args, kwargs, _ = self._traced_call(args, kwargs)
-        emit_deltas = bool(self.ctx and self.ctx.data_engine)
-        response = await _run_with_recovery(
-            functools.partial(self._complete_attempt, emit_deltas, *args, **kwargs),
-            provider=self._provider_value(),
-            endpoint_key=self._endpoint_key(),
+        return await self._invoke(True, args, kwargs)
+
+    async def _invoke(self, stream, args, kwargs):
+        async def run():
+            traced_args, traced_kwargs, _ = self._traced_call(args, kwargs)
+            if stream:
+                emit = bool(self.ctx and self.ctx.data_engine)
+                call = functools.partial(self._complete_attempt, emit)
+            else:
+                call = self.base_model.ainvoke
+            response = await _run_with_recovery(
+                functools.partial(call, *traced_args, **traced_kwargs),
+                provider=self._provider_value(),
+                endpoint_key=self._endpoint_key(),
+            )
+            self._meter_usage(response)
+            return response
+
+        name = self.endpoint.model_name if self.endpoint else ""
+        # Planner, Operator and other callers already own their failover.
+        if _FALLBACK_AVAILABLE.get() or not self._backup_factory:
+            return await attempt_primary(self.ctx, name, run)
+        return await with_fallback(
+            lambda: attempt_primary(self.ctx, name, run),
+            lambda: self._backup_factory()._invoke(stream, args, kwargs),
+            none_should_fallback=False,
         )
-        self._meter_usage(response)
-        return response
 
     def _emit_stream_delta(self, stream_exec_id, chunk) -> None:
         content = getattr(chunk, "content", None)
@@ -944,6 +981,7 @@ def _resolve_endpoint(
             ) from exc
 
     cfg = ctx.llm_config.get_utils(name) if is_utils else ctx.llm_config.get_agent(name)
+    role = cfg
 
     if use_fallback:
         cfg = getattr(cfg, "fallback", None)
@@ -961,7 +999,7 @@ def _resolve_endpoint(
         provider=ModelProvider.from_string(provider_val),
         model_name=str(model_val),
         temperature=_get_val(cfg, "temperature", (int, float)) or 0.0,
-        timeout_seconds=_get_val(cfg, "timeout", (int, float)) or 60.0,
+        timeout_seconds=_get_val(role, "timeout", (int, float)) or 60.0,
         thinking_budget=_get_val(cfg, "thinking_budget", int),
         thinking_level=_get_val(cfg, "thinking_level", str),
         reasoning_effort=_get_val(cfg, "reasoning_effort", str),
@@ -998,7 +1036,30 @@ def _get_llm(
     handler = DataEngineCallbackHandler(ctx)
     bound_model = raw_model.with_config(callbacks=[handler])
 
-    return RobustChatModelWrapper(bound_model, ctx, endpoint=endpoint)  # type: ignore
+    backup_factory = None
+    if (
+        not use_fallback
+        and endpoint.provider == ModelProvider.OPENAI
+        and endpoint.model_name.startswith("openai-apikey/")
+    ):
+        backup = _resolve_endpoint(ctx, name, is_utils=is_utils, use_fallback=True)
+        if (
+            backup
+            and backup.provider == endpoint.provider
+            and is_chatgpt_route(endpoint.model_name, backup.model_name)
+        ):
+            backup_factory = functools.partial(
+                _get_llm,
+                ctx,
+                name,
+                is_utils=is_utils,
+                use_fallback=True,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+            )
+    return RobustChatModelWrapper(
+        bound_model, ctx, endpoint=endpoint, backup_factory=backup_factory
+    )  # type: ignore
 
 
 get_llm: GetLLM = _get_llm
@@ -1046,6 +1107,8 @@ class _ObservedFallback(FallbackRunner):
             _FALLBACK_AVAILABLE.reset(token)
 
     def fallback_reason(self, error: Exception) -> tuple[str, str | None] | None:
+        if isinstance(error, _RoutePreviouslyRejected):
+            return ("reuse", error.failure.category.value)
         if isinstance(error, LLMCallError):
             reason, failure = "terminal_error", error.failure
         else:
@@ -1055,6 +1118,9 @@ class _ObservedFallback(FallbackRunner):
         return (reason, failure.category.value) if failure.should_fallback else None
 
     def on_fallback(self, reason: str, category: str | None, error: str | None) -> None:
+        if reason == "reuse":
+            llm_logger.debug("Reusing task fallback after %s for %s", category, error)
+            return
         llm_logger.warning(
             f"❗ Main LLM inference failed ({reason}"
             f"{f': {error}' if error else ''}). Falling back..."
@@ -1097,7 +1163,10 @@ async def acomplete_operator(
         return await _with_action_fallback(main_call=lambda: invoke(primary, messages))
 
     async def invoke_backup():
-        model = get_llm(ctx, name="operator", use_fallback=True)
+        overrides = {}
+        if is_chatgpt_route(primary.endpoint.model_name, backup.model_name):
+            overrides["reasoning_effort"] = primary.endpoint.reasoning_effort
+        model = get_llm(ctx, name="operator", use_fallback=True, **overrides)
         request_messages = messages
         if resolve_image_carrier(primary) == "tool" and resolve_image_carrier(model) == "human":
             request_messages = []

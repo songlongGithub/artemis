@@ -41,6 +41,7 @@ class FailureCategory(StrEnum):
     TIMEOUT = "timeout"
     CONNECTION = "connection"
     AUTHENTICATION = "authentication"
+    QUOTA_EXHAUSTED = "quota_exhausted"
     BAD_REQUEST = "bad_request"
     CANCELLED = "cancelled"
     UNKNOWN = "unknown"
@@ -67,11 +68,12 @@ class Failure:
 
 def extract_status_code(error: BaseException) -> int | None:
     """Best-effort extraction of an HTTP-ish status code from an exception."""
-    code = getattr(error, "code", None) or getattr(error, "status_code", None)
-    try:
-        return int(code) if code is not None else None
-    except (TypeError, ValueError):
-        return None
+    for code in (getattr(error, "status_code", None), getattr(error, "code", None)):
+        try:
+            return int(code)
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 _RATE_LIMIT_MARKERS = ("rate limit", "quota", "resource_exhausted")
@@ -90,6 +92,21 @@ def classify_failure(error: BaseException) -> Failure:
     code = extract_status_code(error)
     message = str(error).lower()
 
+    # Responses may deliver an error event inside an HTTP 200 stream.
+    provider_code = getattr(error, "code", None)
+    body = getattr(error, "body", None)
+    if isinstance(body, dict):
+        detail = body.get("error", body)
+        if isinstance(detail, dict):
+            provider_code = detail.get("code") or provider_code
+    if code in {401, 403} or provider_code in ("expired_secret_key", "invalid_api_key"):
+        return Failure(FailureCategory.AUTHENTICATION, False, True)
+    if (
+        provider_code
+        in ("credit_balance_exhausted", "insufficient_quota", "billing_hard_limit_reached")
+        or "no credits remaining" in message
+    ):
+        return Failure(FailureCategory.QUOTA_EXHAUSTED, False, True)
     if code == 429 or any(marker in message for marker in _RATE_LIMIT_MARKERS):
         return Failure(FailureCategory.RATE_LIMIT, True, True)
     if code in {500, 502, 503, 504} or any(marker in message for marker in _UNAVAILABLE_MARKERS):
@@ -98,7 +115,7 @@ def classify_failure(error: BaseException) -> Failure:
         return Failure(FailureCategory.TIMEOUT, True, True)
     if isinstance(error, (ConnectionError, OSError)):
         return Failure(FailureCategory.CONNECTION, True, True)
-    if code in {401, 403} or any(marker in message for marker in _AUTH_MARKERS):
+    if any(marker in message for marker in _AUTH_MARKERS):
         # Not retryable against the same endpoint, but a fallback endpoint may
         # use a different (working) credential.
         return Failure(FailureCategory.AUTHENTICATION, False, True)
@@ -161,6 +178,7 @@ _DEFAULT_RETRY_POLICIES: dict[FailureCategory, RetryPolicy] = {
     FailureCategory.UNKNOWN: RetryPolicy(max_attempts=2, base_delay=1.0, max_delay=5.0),
     # Non-retryable categories get a single attempt by definition.
     FailureCategory.AUTHENTICATION: RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0),
+    FailureCategory.QUOTA_EXHAUSTED: RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0),
     FailureCategory.BAD_REQUEST: RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0),
     FailureCategory.CANCELLED: RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0),
 }

@@ -51,6 +51,7 @@ __all__ = [
     "get_default_llm_config",
     "get_operator_model_provider",
     "get_summarizer_reasoning_effort",
+    "is_chatgpt_route",
     "initialize_llm_config",
     "lightweight_judge_default",
     "load_llm_config_override",
@@ -146,6 +147,15 @@ def get_operator_model_provider(ctx: Any = None) -> str:
     return provider if isinstance(provider, str) else "google"
 
 
+def is_chatgpt_route(primary: str, fallback: str | None) -> bool:
+    """OpenCodex exposes the same model through API keys and ChatGPT."""
+    return (
+        isinstance(primary, str)
+        and primary.startswith("openai-apikey/")
+        and fallback == "openai/" + primary.removeprefix("openai-apikey/")
+    )
+
+
 def get_summarizer_reasoning_effort(ctx: Any, model_name: str, provider: str) -> str | None:
     """Inherit the effort only when an auxiliary model matches its configured route."""
     config = getattr(ctx, "llm_config", None)
@@ -213,28 +223,26 @@ def _expand_default_into_nodes(config_dict: dict) -> dict:
         if optional_node in nodes_override:
             all_agent_nodes.append(optional_node)
 
-    result: dict[str, Any] = {}
-    for node in all_agent_nodes:
+    def expand_role(node: str) -> dict[str, Any]:
         node_cfg = dict(default_model_cfg)
-        if node in nodes_override:
-            for k, v in nodes_override[node].items():
-                if isinstance(v, dict) and isinstance(node_cfg.get(k), dict):
-                    node_cfg[k] = {**node_cfg[k], **v}
-                else:
-                    node_cfg[k] = v
-        result[node] = node_cfg
+        for k, v in nodes_override.get(node, {}).items():
+            if isinstance(v, dict) and isinstance(node_cfg.get(k), dict):
+                node_cfg[k] = {**node_cfg[k], **v}
+            else:
+                node_cfg[k] = v
+        # Same-model route changes inherit each role's effort, including Hopper.
+        # Copy the nested dict so this never changes a sibling's default.
+        backup = node_cfg.get("fallback")
+        if (
+            isinstance(backup, dict)
+            and node_cfg.get("provider") == backup.get("provider") == "openai"
+            and is_chatgpt_route(node_cfg.get("model"), backup.get("model"))
+        ):
+            node_cfg["fallback"] = {"reasoning_effort": node_cfg.get("reasoning_effort"), **backup}
+        return node_cfg
 
-    utils_dict: dict[str, Any] = {}
-    for util in all_utils_nodes:
-        util_cfg = dict(default_model_cfg)
-        if util in nodes_override:
-            for k, v in nodes_override[util].items():
-                if isinstance(v, dict) and isinstance(util_cfg.get(k), dict):
-                    util_cfg[k] = {**util_cfg[k], **v}
-                else:
-                    util_cfg[k] = v
-        utils_dict[util] = util_cfg
-    result["utils"] = utils_dict
+    result: dict[str, Any] = {node: expand_role(node) for node in all_agent_nodes}
+    result["utils"] = {node: expand_role(node) for node in all_utils_nodes}
 
     return result
 

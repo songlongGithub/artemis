@@ -38,6 +38,7 @@ class VideoFailureCategory(StrEnum):
     TIMEOUT = "timeout"
     CONNECTION = "connection"
     AUTHENTICATION = "authentication"
+    QUOTA_EXHAUSTED = "quota_exhausted"
     BAD_REQUEST = "bad_request"
     MEDIA_PROCESSING = "media_processing"
     CANCELLED = "cancelled"

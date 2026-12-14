@@ -225,26 +225,26 @@ Omitting the port uses the normal scheduler. The selected instance must
 already be running, and the caller must retain and renew its ADB Remote lease
 until the task finishes.
 
-## OpenAI API-key route for GPT-6.1 Terra
+## OpenCodex routes for GPT-6.1 Terra
 
-The default and visual/capsule summary model is
-`openai-apikey/gpt-6.1-terra`. The provider prefix selects OpenCodex's existing
-OpenAI API-key backend; the local gateway URL and credential remain in `.env`.
-No upstream key is copied into this repository. There is no secondary
-model route; Flash Decisions stays disabled by default. Initialization and
-request errors are surfaced instead of switching to Gemini.
+The default route is `openai-apikey/gpt-6.1-terra--fast`. The fallback
+`openai/gpt-6.1-terra--fast` selects the same model from OpenCodex's ChatGPT
+pool. Both use the local gateway URL and credential in `.env`. OpenCodex maps
+`--fast` to a priority request. The upstream service determines the actual tier.
+Flash Decisions remains disabled by default.
 
-Flash Operator and Flash summaries use medium reasoning. Pro roles inherit max;
-the package-name Hopper uses low. The request timeout is 120 seconds. Existing
-80K transcript compression limits remain in effect.
+An authentication failure or exhausted credits immediately switches the task
+to ChatGPT. Later calls in that task reuse the fallback for that model.
+The next task tries the API-key route again. Ordinary rate limits keep the
+gateway retry policy. Cancellation and invalid requests do not trigger a
+route change. Removing the configured fallback disables failover.
 
-Terra clients use stateless Responses (`store=false`), including provider-prefixed
-IDs. Sampling temperature is omitted unless reasoning is explicitly none. A raw
-text probe succeeded through Responses, while the previous Chat Completions tool
-request returned 400. Regression tests cover function-call output replay, omission
-of fallback models, primary-only retry exhaustion without a global pause, and Flash initialization
-errors without an implicit Google client. Planner, Outputter and Hopper accept
-an omitted fallback model.
+Flash Operator and Flash summaries use medium reasoning on both routes.
+Pro roles inherit max and the package-name Hopper uses low. The request
+timeout is 120 seconds. Existing 80K transcript compression limits remain
+in effect. Terra uses stateless Responses (`store=false`) and omits sampling
+temperature unless reasoning is explicitly none. The Artemis gateway owns
+retries, including when the provider returns an error inside a stream.
 
 ## Recording readiness and ADB relay compatibility
 

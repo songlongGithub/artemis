@@ -23,6 +23,7 @@ from typing import Any, Literal, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from artemis.data_engine.engine import DataEngine
+    from artemis.llm.reliability import Failure
 
 try:
     from adbutils import AdbClient
@@ -171,6 +172,8 @@ class ArtemisContext(DeviceClientAccessors, BaseModel):
     retired instead of counting it as a pass or failure."""
 
     _genai_client: Any | None = PrivateAttr(default=None)
+    # A rejected credential only suppresses retries within this task.
+    _unavailable_llm_routes: dict[str, Failure] = PrivateAttr(default_factory=dict)
     _video_blackboard: Any | None = PrivateAttr(default=None)
     _video_circuit_breaker: Any | None = PrivateAttr(default=None)
     _mobile_controller: Any | None = PrivateAttr(default=None)
