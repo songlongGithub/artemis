@@ -707,11 +707,12 @@ class AgentBase:
                             stop_task = asyncio.create_task(_safe_stop_recording())
                             try:
                                 stop_result = await asyncio.shield(stop_task)
-                            except (asyncio.CancelledError, BaseException):
+                            except (asyncio.CancelledError, KeyboardInterrupt):
                                 try:
-                                    stop_result = await asyncio.wait_for(stop_task, timeout=15.0)
+                                    await asyncio.wait_for(stop_task, timeout=15.0)
                                 except Exception:
-                                    stop_result = None
+                                    pass
+                                raise
 
                             if stop_result and stop_result.success and stop_result.video_path:
                                 logger.info(
@@ -723,7 +724,8 @@ class AgentBase:
                                     f"[{task_name}] Failed to save screen"
                                     f" recording: {stop_result.message}"
                                 )
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, KeyboardInterrupt):
+                # Standalone CLI turns SIGTERM into KeyboardInterrupt.
                 err = f"[{task_name}] Task cancelled"
                 logger.warning(err)
                 await task.finalize(
@@ -884,11 +886,11 @@ class AgentBase:
 
     async def _finalize_tracing(self, task: Task, context: ArtemisContext):
         if context.data_engine:
-            session_status = "completed"
-            if task.status == "failed":
-                session_status = "failed"
-            elif task.status == "cancelled":
-                session_status = "cancelled"
+            # Never infer success if the runner was interrupted before finalize().
+            session_status = task.status
+            if session_status not in ("completed", "failed", "cancelled"):
+                current = asyncio.current_task()
+                session_status = "cancelled" if current and current.cancelling() else "failed"
             context.data_engine.end_session(status=session_status)
 
         exec_setup_ctx = context.execution_setup

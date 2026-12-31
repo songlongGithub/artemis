@@ -64,7 +64,8 @@ async def test_device_context_uses_adb_size_without_starting_ui_client():
 
 
 @pytest.mark.asyncio
-async def test_task_that_never_acquires_queue_does_not_create_trace_session():
+async def test_task_that_never_acquires_queue_does_not_create_trace_session(monkeypatch):
+    monkeypatch.setattr("third_party.mobile_use.config.llm.settings.OPENAI_API_KEY", "offline-test")
     agent = Agent()
     agent._initialized = True
     agent._device_context = DeviceContext(
@@ -120,6 +121,7 @@ async def test_agent_inherits_session_id_from_env_and_propagates_to_tracing(monk
     canonical_sid = "a1b2c3d4-e5f6-4a5b-8c9d-0e1f2a3b4c5d"
     monkeypatch.setenv("ARTEMIS_SESSION_ID", canonical_sid)
 
+    monkeypatch.setattr("third_party.mobile_use.config.llm.settings.OPENAI_API_KEY", "offline-test")
     agent = Agent()
     assert agent._session_id == canonical_sid
 
@@ -142,3 +144,30 @@ async def test_agent_inherits_session_id_from_env_and_propagates_to_tracing(monk
         mock_data_engine.start_session.assert_called_once()
         call_kwargs = mock_data_engine.start_session.call_args.kwargs
         assert call_kwargs["session_id"] == uuid.UUID(canonical_sid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,expected",
+    [
+        ("running", "failed"),
+        ("cancelled", "cancelled"),
+        ("failed", "failed"),
+        ("completed", "completed"),
+    ],
+)
+async def test_trace_only_records_confirmed_success(status, expected):
+    agent = object.__new__(Agent)
+    ctx = MagicMock(execution_setup=None)
+    await agent._finalize_tracing(task=MagicMock(status=status), context=ctx)
+    ctx.data_engine.end_session.assert_called_once_with(status=expected)
+
+
+@pytest.mark.asyncio
+async def test_trace_cancel_before_finalize():
+    agent = object.__new__(Agent)
+    ctx = MagicMock(execution_setup=None)
+    with patch("asyncio.current_task") as current:
+        current.return_value.cancelling.return_value = 1
+        await agent._finalize_tracing(task=MagicMock(status="running"), context=ctx)
+    ctx.data_engine.end_session.assert_called_once_with(status="cancelled")
