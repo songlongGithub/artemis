@@ -35,20 +35,21 @@ context is rebuilt only when a compression event replaces or folds turns.
 """
 
 import asyncio
-from dataclasses import dataclass, field
 import json
-from pathlib import Path
 import re
 import time
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
 from artemis.config.llm import (
+    fallback_effort,
     get_operator_model_provider,
     get_summarizer_reasoning_effort,
-    is_chatgpt_route,
+    is_proxy_pair,
 )
 from artemis.llm.router import ModelEndpoint, ModelFactory, ModelProvider
 from artemis.memory.step_memory import JobKey, StepLens, StepMemoryService
@@ -357,8 +358,9 @@ class StepCapsuleLens(StepLens):
     def _get_fallback_llm(self):
         if self._fallback_llm is None and self._fallback_model_name:
             effort = (
-                self._reasoning_effort
-                if is_chatgpt_route(self._model_name, self._fallback_model_name)
+                fallback_effort(self._reasoning_effort)
+                if self._reasoning_effort
+                and is_proxy_pair(self._model_name, self._fallback_model_name)
                 else None
             )
             self._fallback_llm = self._build_llm(self._fallback_model_name, effort)

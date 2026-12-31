@@ -17,7 +17,6 @@
 from pathlib import Path
 from typing import Any
 
-
 from artemis.config.constants import (
     LLM_CONFIG_FILENAME,
     AgentNode,
@@ -51,7 +50,8 @@ __all__ = [
     "get_default_llm_config",
     "get_operator_model_provider",
     "get_summarizer_reasoning_effort",
-    "is_chatgpt_route",
+    "is_proxy_pair",
+    "fallback_effort",
     "initialize_llm_config",
     "lightweight_judge_default",
     "load_llm_config_override",
@@ -147,13 +147,19 @@ def get_operator_model_provider(ctx: Any = None) -> str:
     return provider if isinstance(provider, str) else "google"
 
 
-def is_chatgpt_route(primary: str, fallback: str | None) -> bool:
-    """OpenCodex exposes the same model through API keys and ChatGPT."""
+def is_proxy_pair(primary: str, fallback: str | None) -> bool:
+    """Both routes use the local OpenAI-compatible gateway."""
     return (
         isinstance(primary, str)
-        and primary.startswith("openai-apikey/")
-        and fallback == "openai/" + primary.removeprefix("openai-apikey/")
+        and primary.startswith("openai/")
+        and isinstance(fallback, str)
+        and fallback.startswith("google/")
     )
+
+
+def fallback_effort(effort: str | None) -> str:
+    """Helium accepts high for Pro and medium for Flash or lighter helpers."""
+    return "high" if effort in ("max", "high") else "medium"
 
 
 def get_summarizer_reasoning_effort(ctx: Any, model_name: str, provider: str) -> str | None:
@@ -230,15 +236,12 @@ def _expand_default_into_nodes(config_dict: dict) -> dict:
                 node_cfg[k] = {**node_cfg[k], **v}
             else:
                 node_cfg[k] = v
-        # Same-model route changes inherit each role's effort, including Hopper.
-        # Copy the nested dict so this never changes a sibling's default.
         backup = node_cfg.get("fallback")
-        if (
-            isinstance(backup, dict)
-            and node_cfg.get("provider") == backup.get("provider") == "openai"
-            and is_chatgpt_route(node_cfg.get("model"), backup.get("model"))
-        ):
-            node_cfg["fallback"] = {"reasoning_effort": node_cfg.get("reasoning_effort"), **backup}
+        if isinstance(backup, dict) and is_proxy_pair(node_cfg.get("model"), backup.get("model")):
+            node_cfg["fallback"] = {
+                **backup,
+                "reasoning_effort": fallback_effort(node_cfg.get("reasoning_effort")),
+            }
         return node_cfg
 
     result: dict[str, Any] = {node: expand_role(node) for node in all_agent_nodes}

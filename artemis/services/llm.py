@@ -19,15 +19,15 @@ thought stream recording, and role-based dynamic dispatching.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar, Token
 import functools
 import logging
-from pathlib import Path
 import re
 import sys
 import time
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
+from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
 
@@ -39,7 +39,7 @@ from artemis.config import (
     get_default_llm_config,
     settings,
 )
-from artemis.config.llm import is_chatgpt_route
+from artemis.config.llm import fallback_effort, is_proxy_pair
 from artemis.context import ArtemisContext
 from artemis.data_engine.trace import CURRENT_TRACE_ID, DataEngineCallbackHandler
 from artemis.llm.google import is_google_chat_model, is_google_provider
@@ -54,13 +54,13 @@ from artemis.llm.reliability import (
     retry_policy_for,
 )
 from artemis.llm.router import ModelEndpoint, ModelFactory, ModelProvider
-from artemis.services.token_meter import record_llm_usage
 from artemis.llm.structured import (
     ParseFailure,
     StructuredOutputError,
     content_to_text,
     parse_structured,
 )
+from artemis.services.token_meter import record_llm_usage
 from artemis.tools.tool_wrapper import resolve_image_carrier, tool_result_messages
 from third_party.mobile_use.llm_service import FallbackRunner, GetLLM, LLMWaitNotice
 from third_party.mobile_use.utils.logger import get_logger
@@ -544,12 +544,12 @@ class _RoutePreviouslyRejected(LLMPermanentError):
 
 
 async def attempt_primary(ctx, model: str, call: Callable[[], Awaitable[T]]) -> T:
-    """Remember permanent rejection of an API-key route for this task only."""
+    """Remember permanent rejection of the primary route for this task only."""
     rejected = getattr(ctx, "_unavailable_llm_routes", None)
     if not (
         isinstance(rejected, dict)
         and isinstance(model, str)
-        and model.startswith("openai-apikey/")
+        and model.startswith("openai/")
         and _FALLBACK_AVAILABLE.get()
     ):
         return await call()
@@ -580,7 +580,7 @@ class RobustChatModelWrapper:
         self._backup_factory = backup_factory
 
     def _derive(self, transform):
-        # Replay bindings lazily on the identical ChatGPT model, including
+        # Replay bindings lazily on the configured backup model, including
         # structured output schemas and callbacks used by the checker.
         backup = self._backup_factory
         return RobustChatModelWrapper(
@@ -1040,13 +1040,13 @@ def _get_llm(
     if (
         not use_fallback
         and endpoint.provider == ModelProvider.OPENAI
-        and endpoint.model_name.startswith("openai-apikey/")
+        and endpoint.model_name.startswith("openai/")
     ):
         backup = _resolve_endpoint(ctx, name, is_utils=is_utils, use_fallback=True)
         if (
             backup
             and backup.provider == endpoint.provider
-            and is_chatgpt_route(endpoint.model_name, backup.model_name)
+            and is_proxy_pair(endpoint.model_name, backup.model_name)
         ):
             backup_factory = functools.partial(
                 _get_llm,
@@ -1055,7 +1055,7 @@ def _get_llm(
                 is_utils=is_utils,
                 use_fallback=True,
                 temperature=temperature,
-                reasoning_effort=reasoning_effort,
+                reasoning_effort=fallback_effort(endpoint.reasoning_effort),
             )
     return RobustChatModelWrapper(
         bound_model, ctx, endpoint=endpoint, backup_factory=backup_factory
@@ -1164,8 +1164,8 @@ async def acomplete_operator(
 
     async def invoke_backup():
         overrides = {}
-        if is_chatgpt_route(primary.endpoint.model_name, backup.model_name):
-            overrides["reasoning_effort"] = primary.endpoint.reasoning_effort
+        if is_proxy_pair(primary.endpoint.model_name, backup.model_name):
+            overrides["reasoning_effort"] = fallback_effort(primary.endpoint.reasoning_effort)
         model = get_llm(ctx, name="operator", use_fallback=True, **overrides)
         request_messages = messages
         if resolve_image_carrier(primary) == "tool" and resolve_image_carrier(model) == "human":

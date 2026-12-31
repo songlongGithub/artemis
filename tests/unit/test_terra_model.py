@@ -10,12 +10,13 @@ from langchain_openai import ChatOpenAI
 
 from artemis.llm.router import ModelEndpoint, ModelFactory, ModelProvider
 
-PRIMARY = "openai-apikey/gpt-6.1-terra--fast"
-CHATGPT = "openai/gpt-6.1-terra--fast"
+PRIMARY = "openai/gpt-6.1-terra--fast"
+BACKUP = "google/gemini-4-helium"
 
 
 @pytest.mark.parametrize(
-    "model", ["gpt-6.1-terra", "openai-apikey/gpt-6.1-terra", PRIMARY, CHATGPT]
+    "model",
+    ["gpt-6.1-terra", "openai-apikey/gpt-6.1-terra", PRIMARY, "openai-apikey/gpt-6.1-terra--fast"],
 )
 @pytest.mark.parametrize("effort", [None, "none", "medium", "max"])
 def test_terra_client_uses_responses_and_compatible_sampling(model, effort):
@@ -37,7 +38,7 @@ def test_gemini_proxy_fallback_keeps_chat_completions():
     client = ModelFactory.create_model(
         ModelEndpoint(
             provider=ModelProvider.OPENAI,
-            model_name="google-antigravity/gemini-3.8-flash",
+            model_name="google/gemini-4-helium",
             api_key="unit-test-only",
         )
     )
@@ -46,7 +47,7 @@ def test_gemini_proxy_fallback_keeps_chat_completions():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", [PRIMARY, CHATGPT])
+@pytest.mark.parametrize("route", [PRIMARY, "openai-apikey/gpt-6.1-terra--fast"])
 async def test_terra_tool_round_trip_uses_responses_wire_protocol(route):
     requests = []
 
@@ -143,14 +144,16 @@ def test_effective_configuration_pairs_terra_routes():
         if role is None:
             continue
         assert role["model"] == PRIMARY
-        assert role["fallback"]["model"] == CHATGPT
+        assert role["fallback"]["model"] == BACKUP
         assert role["provider"] == role["fallback"]["provider"] == "openai"
         effort = "low" if name == "hopper" else "max"
-        assert role["reasoning_effort"] == role["fallback"]["reasoning_effort"] == effort
+        assert role["reasoning_effort"] == effort
+        assert role["fallback"]["reasoning_effort"] == ("medium" if name == "hopper" else "high")
 
 
 def test_disabled_fallback_does_not_construct_a_model():
     from types import SimpleNamespace
+
     from artemis.config.llm import (
         LLMConfig,
         _expand_default_into_nodes,
@@ -176,6 +179,7 @@ def test_disabled_fallback_does_not_construct_a_model():
 async def test_terra_failover_uses_same_tools_and_skips_rejected_route_for_task(effort, failure):
     from langchain_core.messages import AIMessageChunk
     from openai import APIError, AuthenticationError
+
     from artemis.config.llm import get_default_llm_config
     from artemis.context import ArtemisContext
     from artemis.services.llm import acomplete_operator, get_llm
@@ -222,13 +226,15 @@ async def test_terra_failover_uses_same_tools_and_skips_rejected_route_for_task(
                 result = await acomplete_operator(ctx, model, tools, messages)
                 assert result.content == "portrait"
             assert ctx._unavailable_llm_routes[PRIMARY].category == failure
-    assert calls == [(PRIMARY, effort), (CHATGPT, effort), (CHATGPT, effort)] * 2
+    backup_effort = "high" if effort == "max" else "medium"
+    assert calls == [(PRIMARY, effort), (BACKUP, backup_effort), (BACKUP, backup_effort)] * 2
     assert [c.args[0] for c in record_event.call_args_list].count("llm_fallback") == 2
 
 
 @pytest.mark.asyncio
 async def test_checker_and_raw_summaries_share_rejection_without_changing_effort():
     from openai import RateLimitError
+
     from artemis.agents.flash.summarizer import VisualStepSummarizer
     from artemis.config.llm import get_default_llm_config
     from artemis.context import ArtemisContext
@@ -266,17 +272,17 @@ async def test_checker_and_raw_summaries_share_rejection_without_changing_effort
         assert (await checker.ainvoke([])).content == "portrait"
         visual = VisualStepSummarizer(ctx, model_name=PRIMARY, reasoning_effort="medium")
         response, route = await visual._request_summary([])
-        assert route == CHATGPT and response.content == "portrait"
+        assert route == BACKUP and response.content == "portrait"
         capsule = StepCapsuleLens(
-            PRIMARY, ctx=ctx, fallback_model_name=CHATGPT, reasoning_effort="medium"
+            PRIMARY, ctx=ctx, fallback_model_name=BACKUP, reasoning_effort="medium"
         )
         with patch.object(capsule, "build_messages", return_value=[]):
             await capsule.render(1, {})
     assert calls == [
         (PRIMARY, "max", schema),
-        (CHATGPT, "max", schema),
-        (CHATGPT, "medium", None),
-        (CHATGPT, "medium", None),
+        (BACKUP, "high", schema),
+        (BACKUP, "medium", None),
+        (BACKUP, "medium", None),
     ]
 
 
@@ -299,10 +305,12 @@ def test_flash_initialization_error_cannot_switch_to_google():
 @pytest.mark.asyncio
 async def test_single_model_503_fails_without_fallback_or_global_pause(monkeypatch, tmp_path):
     from types import SimpleNamespace
+
     from openai import InternalServerError
+
     from artemis.config.llm import get_default_llm_config
-    from artemis.services import llm as service
     from artemis.llm.reliability import LLMExhaustedError
+    from artemis.services import llm as service
 
     service._ENDPOINT_BREAKER._states.clear()
     pause = tmp_path / "pause"
@@ -374,7 +382,9 @@ async def test_hopper_works_with_an_omitted_fallback():
 async def test_outputter_works_with_an_omitted_fallback():
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+
     from langchain_core.messages import AIMessage
+
     from artemis.agents.outputter.outputter import _run_react_loop
 
     primary = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(content="Verified")))

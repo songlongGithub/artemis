@@ -7,9 +7,9 @@ port so "the service answers" is a switch the test flips.
 
 from __future__ import annotations
 
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import subprocess
 
 import pytest
 
@@ -714,3 +714,30 @@ def test_uiautomation_holders_classifies_processes(env):
     adb.holders[SERIAL] = U2_LINES + ["31000 io.appium.uiautomator2.server.test", "7 sh"]
     holders = manager.uiautomation_holders(SERIAL)
     assert holders == {"uiautomator2": [24635], "appium": [31000]}
+
+
+def test_same_relay_serial_separate_servers_keep_host_token_shared(env, tmp_path, monkeypatch):
+    from artemis.runtime.adb_endpoint import AdbEndpoint
+
+    _, _, manager = env
+    relay = "relay.invalid:443"
+
+    def use(port):
+        monkeypatch.setattr(
+            hm, "current_adb_endpoint", lambda: AdbEndpoint.create("127.0.0.1", port)
+        )
+
+    use(57001)
+    with manager._provision_mutex(relay):
+        use(57002)
+        with manager._provision_mutex(relay):
+            assert len(list((tmp_path / "mutex").glob("*.mutex"))) == 2
+        monkeypatch.setattr(hm, "_PROVISION_MUTEX_TIMEOUT_SECONDS", -1)
+        use(57001)
+        with pytest.raises(TimeoutError), manager._provision_mutex(relay):
+            pass
+    with manager._provision_mutex("host-token:/shared"):
+        use(57002)
+        with pytest.raises(TimeoutError), manager._provision_mutex("host-token:/shared"):
+            pass
+    assert not list((tmp_path / "mutex").glob("*.mutex"))

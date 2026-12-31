@@ -30,6 +30,7 @@ TESTS = [
     "tests/unit/mcp/test_background_task_runner.py",
     "tests/unit/admin_console/test_task_queue_service.py",
     "tests/unit/runtime/test_device_lock.py",
+    "tests/unit/runtime/test_helper_manager.py",
     "tests/unit/mcp/test_diagnose_tool.py",
     "tests/unit/config/test_optional_llm_roles.py",
     "tests/unit/agents/test_local_model_routing.py",

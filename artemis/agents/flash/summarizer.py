@@ -35,9 +35,10 @@ from jinja2 import Template
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
 from artemis.config.llm import (
+    fallback_effort,
     get_operator_model_provider,
     get_summarizer_reasoning_effort,
-    is_chatgpt_route,
+    is_proxy_pair,
 )
 from artemis.context import ArtemisContext
 from artemis.llm.router import ModelEndpoint, ModelFactory, ModelProvider
@@ -203,9 +204,14 @@ class VisualStepSummarizer(StepMemoryService):
                     provider == ModelProvider.OPENAI
                     and getattr(role, "model", None) == target_model
                     and getattr(backup, "provider", None) == provider.value
-                    and is_chatgpt_route(target_model, backup.model)
+                    and is_proxy_pair(target_model, backup.model)
                 ):
-                    self._backup_endpoint = endpoint.model_copy(update={"model_name": backup.model})
+                    self._backup_endpoint = endpoint.model_copy(
+                        update={
+                            "model_name": backup.model,
+                            "reasoning_effort": fallback_effort(effective_effort),
+                        }
+                    )
         else:
             kwargs = {"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}
             self._llm = get_llm(ctx, name="summarizer", **kwargs)

@@ -61,25 +61,25 @@ Appium's is never touched, the error names it instead.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import secrets
 import subprocess
 import threading
 import time
-from typing import Any
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
 
 from artemis.config.constants import ENV_ARTEMIS_HELPER_AUTO_INSTALL
 from artemis.config.paths import get_temp_dir
-from artemis.runtime.adb_endpoint import adb_command
+from artemis.runtime.adb_endpoint import adb_command, current_adb_endpoint
 from third_party.mobile_use.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -548,7 +548,13 @@ class AccessibilityHelperManager:
         """Serialise installs across Artemis processes sharing one device."""
         root = get_temp_dir("helper-provision")
         root.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256(serial.encode("utf-8")).hexdigest()[:16]
+        # Relay serials may be identical across different isolated ADB servers.
+        # A host token, in contrast, is shared across all endpoints.
+        endpoint = current_adb_endpoint()
+        key = serial
+        if not endpoint.is_local_default and not serial.startswith("host-token:"):
+            key = f"{endpoint.identity}/{serial}"
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
         path = root / f"{digest}.mutex"
         started = time.monotonic()
         while True:

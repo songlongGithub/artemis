@@ -225,26 +225,24 @@ Omitting the port uses the normal scheduler. The selected instance must
 already be running, and the caller must retain and renew its ADB Remote lease
 until the task finishes.
 
-## OpenCodex routes for GPT-6.1 Terra
+## OpenCodex routes for Terra and Helium
 
-The default route is `openai-apikey/gpt-6.1-terra--fast`. The fallback
-`openai/gpt-6.1-terra--fast` selects the same model from OpenCodex's ChatGPT
-pool. Both use the local gateway URL and credential in `.env`. OpenCodex maps
-`--fast` to a priority request. The upstream service determines the actual tier.
-Flash Decisions remains disabled by default.
+The primary route is `openai/gpt-6.1-terra--fast` through ChatGPT. The fallback
+`google/gemini-4-helium` uses the Google key pool. Both use OpenCodex's local
+OpenAI-compatible endpoint. Terra uses stateless Responses and Helium uses
+Chat Completions. OpenCodex requests priority for `--fast`. The upstream
+service determines the actual tier.
 
-An authentication failure or exhausted credits immediately switches the task
-to ChatGPT. Later calls in that task reuse the fallback for that model.
-The next task tries the API-key route again. Ordinary rate limits keep the
-gateway retry policy. Cancellation and invalid requests do not trigger a
-route change. Removing the configured fallback disables failover.
+After a permanent authentication or quota failure, subsequent calls in that
+task reuse the fallback. New tasks try the primary route again. Cancellation
+and invalid requests do not switch routes. Removing the configured fallback
+disables failover.
 
-Flash Operator and Flash summaries use medium reasoning on both routes.
-Pro roles inherit max and the package-name Hopper uses low. The request
-timeout is 120 seconds. Existing 80K transcript compression limits remain
-in effect. Terra uses stateless Responses (`store=false`) and omits sampling
-temperature unless reasoning is explicitly none. The Artemis gateway owns
-retries, including when the provider returns an error inside a stream.
+Flash Operator and Flash summaries use medium on both routes. Pro uses max
+on Terra and high on Helium. Hopper uses low on Terra and medium on Helium.
+
+For isolated ADB servers the accessibility helper provision lock includes the
+endpoint and serial. The token file lock remains shared across endpoints.
 
 ## Recording readiness and ADB relay compatibility
 
